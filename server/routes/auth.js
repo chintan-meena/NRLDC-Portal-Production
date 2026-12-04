@@ -6,6 +6,18 @@
  * POST /api/auth/forgot-password → emails a reset code (rate-limited by design)
  * POST /api/auth/reset-password  → completes a reset with that code
  * POST /api/auth/request-password-reset → queues a reset for an admin to approve
+ * GET  /api/auth/challenge    → public key and nonce for sealing a password
+ * GET  /api/auth/captcha      → a CAPTCHA picture for the public forms
+ * GET  /api/auth/session      → who the session cookie belongs to (signed in)
+ *
+ * A successful sign-in opens a server-side session (auth/sessions.js) and sets
+ * it as an HttpOnly cookie; no token ever appears in a response body, so no
+ * page script can read it.
+ *
+ * Every password in a request body arrives sealed (see auth/sealing.js) and is
+ * opened by unsealPasswords() before the handler sees it. Routes that take a
+ * username are also held per username after repeated failures
+ * (middleware/loginThrottle.js), on top of the per-address limit.
  *
  * Mail is the scarce resource here — the plan allows a few hundred messages a
  * day — so both code-sending paths are deliberately frugal. A login code is
@@ -19,8 +31,18 @@ const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const pool = require('../db');
 const { logEvent } = require('../utils/log');
-const { issueToken, sessionSecret } = require('../auth/tokens');
-const { validatePassword } = require('../utils/password');
+const { sessionSecret } = require('../auth/tokens');
+const { validatePassword, isLegacyDefault } = require('../utils/password');
+const { issueChallenge, unsealPasswords, pruneChallenges } = require('../auth/sealing');
+const { loginThrottle, pruneThrottle } = require('../middleware/loginThrottle');
+const { disposableEmailError } = require('../utils/disposableEmail');
+const { startSession, endSession, endUserSessions, pruneSessions } = require('../auth/sessions');
+const { issueCaptcha, requireCaptcha, pruneCaptchas } = require('../auth/captcha');
+const { formLimiter } = require('../middleware/rateLimit');
+const { reuseError, rememberCurrentPassword } = require('../utils/passwordHistory');
+const {
+  setSessionCookie, clearSessionCookie, readDeviceCookie, setDeviceCookie,
+} = require('../utils/cookies');
 const { escapeHtml } = require('../utils/html');
 const { usernameFromAcronym } = require('../utils/usernames');
 const { isTrader } = require('../utils/trade');
@@ -180,6 +202,10 @@ async function pruneExpired() {
     await pool.query('DELETE FROM login_otps WHERE expires_at < NOW()');
     await pool.query('DELETE FROM revoked_tokens WHERE expires_at < NOW()');
     await pruneExpiredDevices();
+    await pruneChallenges();
+    await pruneThrottle();
+    await pruneSessions();
+    await pruneCaptchas();
   } catch { /* not worth failing a login over */ }
 }
 
@@ -206,26 +232,137 @@ function authFailure(res, body) {
   return res.json(body);
 }
 
+const LOCKED = 'Your account is locked. Please contact the Admin to unlock.';
+const LEGACY_DEFAULT_REFUSED = 'That password is no longer accepted. Use "Forgot password?" to set your own with an emailed code, '
+  + 'or ask your administrator for a temporary password.';
+
+/** The words a failed-attempt lockout is announced with — real or emulated. */
+const lockedForMessage = (minutes) =>
+  `Too many attempts — your account is locked for about ${minutes} minutes. Then you can try again, or contact the Admin.`;
+const lockedUntilMessage = (minutes) =>
+  `Your account is locked after too many attempts. Try again in about ${minutes} minute${minutes === 1 ? '' : 's'}, or contact the Admin.`;
+
+/**
+ * The answer an unknown username gets: the same sequence a real account goes
+ * through — invalid, invalid, locked — counted from the per-username record
+ * loginThrottle keeps anyway. Without this, the attempt that locks a real
+ * account said "locked" while an unknown one kept saying "invalid", which told
+ * a tester exactly which usernames exist.
+ */
+async function answerForUnknownUser(username) {
+  const lockoutAttempts = await getNumber('lockoutAttempts', 'NRLDC', 3);
+  const lockoutMinutes = await getNumber('lockoutMinutes', 'NRLDC', DEFAULT_LOCKOUT_MINUTES);
+  const key = `/login:${String(username).trim().toLowerCase().slice(0, 150)}`;
+  const res = await pool.query(
+    `SELECT failures FROM login_throttle
+      WHERE key = $1 AND window_started >= NOW() - INTERVAL '15 minutes'`, [key]
+  );
+  const attempt = (res.rows[0]?.failures || 0) + 1;
+  if (attempt === lockoutAttempts) return { locked: true, error: lockedForMessage(lockoutMinutes) };
+  if (attempt > lockoutAttempts) return { locked: true, error: lockedUntilMessage(lockoutMinutes) };
+  return { error: GENERIC_LOGIN_ERROR };
+}
+
+/** j***@example.in — enough for the owner to recognise, not enough to harvest. */
+function maskEmail(email) {
+  const [local, domain] = String(email || '').split('@');
+  if (!domain) return '';
+  return `${local.slice(0, 2)}${'*'.repeat(Math.max(3, local.length - 2))}@${domain}`;
+}
+
+// What the browser is told about the signed-in account. Nothing else from the
+// users row leaves the server.
+const PUBLIC_USER_COLUMNS = `id, username, name, role, region, email, email2, email3, mobile,
+  energy_category, locked, preferred_landing, bypass_2fa, can_upload_cycle_data, wbes_acronym,
+  qca_name, must_change_password`;
+
+async function loadPublicUser(username) {
+  const res = await pool.query(`SELECT ${PUBLIC_USER_COLUMNS} FROM users WHERE username = $1`, [username]);
+  return res.rows[0] || null;
+}
+
+/**
+ * Open a session, hand the browser its cookie, and answer with the account.
+ * The session token travels only in the HttpOnly cookie, never in the body.
+ */
+async function signIn(req, res, user, extra = {}) {
+  const token = await startSession(user, req);
+  setSessionCookie(res, token);
+  return res.json({ success: true, requiresOTP: false, user: await loadPublicUser(user.username), ...extra });
+}
+
+// GET /api/auth/captcha — a fresh picture for a public form.
+router.get('/captcha', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await issueCaptcha());
+  } catch (err) {
+    console.error('[AUTH /captcha]', err);
+    res.status(500).json({ error: 'Could not prepare the form. Please try again.' });
+  }
+});
+
+// GET /api/auth/session — who is signed in. Mounted behind requireAuth in
+// index.js; a page reload uses it to pick up where it was, so nothing about the
+// account needs to be kept in the browser's storage.
+router.get('/session', async (req, res) => {
+  try {
+    const user = await loadPublicUser(req.auth.username);
+    if (!user) return res.status(401).json({ error: 'Please sign in to continue.' });
+    res.json({ user });
+  } catch (err) {
+    console.error('[AUTH /session]', err);
+    res.status(500).json({ error: 'Could not load your session.' });
+  }
+});
+
+// GET /api/auth/challenge — what the browser seals the next password with.
+// Each one is single use, so it must never be served from a cache.
+router.get('/challenge', async (req, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await issueChallenge());
+  } catch (err) {
+    console.error('[AUTH /challenge]', err);
+    res.status(500).json({ error: 'Could not prepare the sign-in form. Please try again.' });
+  }
+});
+
 
 // POST /api/auth/login
-router.post('/login', async (req, res) => {
-  const { username, password, deviceToken } = req.body;
-  if (!username || !password) {
+//
+// The CAPTCHA is checked before the per-username throttle, so only an attempt
+// that got past the CAPTCHA counts toward holding a username. The other way
+// round, five requests with a made-up CAPTCHA answer — no solving needed —
+// held anyone's username for fifteen minutes. The password arrives sealed.
+router.post('/login', requireCaptcha, loginThrottle, unsealPasswords('password'), async (req, res) => {
+  const { username, password } = req.body;
+  // The trusted-browser proof is an HttpOnly cookie, never part of the body.
+  const deviceToken = readDeviceCookie(req);
+  if (!username || !password || typeof username !== 'string' || username.length > 150) {
     return res.status(400).json({ success: false, error: 'Username and password are required.' });
   }
 
+  // The old shared default password is public, so it opens nothing — not even
+  // an account still set to it. Checked before the username is looked up, so
+  // the answer is the same whether or not the account exists. Its owner can
+  // set a password of their own with an emailed reset code.
+  if (isLegacyDefault(password)) {
+    await logEvent('warn', `Login refused for "${String(username).slice(0, 150)}": the old shared default password is no longer accepted.`);
+    return authFailure(res, { success: false, error: LEGACY_DEFAULT_REFUSED });
+  }
+
   try {
-    // Get config
     // Find user first: the lockout threshold is a regional setting, so it
     // cannot be read until we know whose region applies.
     const userRes = await pool.query('SELECT * FROM users WHERE LOWER(username) = LOWER($1)', [username]);
     if (userRes.rows.length === 0) {
       // Spend the same bcrypt time a real account would, so an unknown username
-      // cannot be identified by a faster response, and answer with the identical
-      // generic message.
+      // cannot be identified by a faster response, and answer exactly as a real
+      // account would at the same attempt — including the lockout.
       await bcrypt.compare(String(password), DUMMY_PASSWORD_HASH);
       await logEvent('error', `Login failed: Username "${username}" does not exist`);
-      return authFailure(res, { success: false, error: GENERIC_LOGIN_ERROR });
+      return authFailure(res, { success: false, ...(await answerForUnknownUser(username)) });
     }
 
     const user = userRes.rows[0];
@@ -242,9 +379,7 @@ router.post('/login', async (req, res) => {
       const mins = minutesUntil(lock.until);
       return authFailure(res, {
         success: false, locked: true,
-        error: mins
-          ? `Your account is locked after too many attempts. Try again in about ${mins} minute${mins === 1 ? '' : 's'}, or contact the Admin.`
-          : 'Your account is locked. Please contact the Admin to unlock.',
+        error: mins ? lockedUntilMessage(mins) : LOCKED,
       });
     }
     if (lock.expired) {
@@ -278,7 +413,7 @@ router.post('/login', async (req, res) => {
         await logEvent('error', `User "${username}" exceeded max login attempts (${lockoutAttempts}). ACCOUNT LOCKED for ${lockoutMinutes} minute(s).`);
         return authFailure(res, {
           success: false, locked: true,
-          error: `Too many attempts — your account is locked for about ${lockoutMinutes} minutes. Then you can try again, or contact the Admin.`,
+          error: lockedForMessage(lockoutMinutes),
         });
       }
       // Generic wording, no attempt count: revealing "Attempt N of M" here (only
@@ -287,10 +422,10 @@ router.post('/login', async (req, res) => {
       return authFailure(res, { success: false, error: GENERIC_LOGIN_ERROR });
     }
 
-    // Password correct — reset failed attempts
+    // Password correct — reset failed attempts. A password someone else set
+    // (users.must_change_password) is replaced before anything else; the auth
+    // middleware enforces that.
     await pool.query('UPDATE users SET failed_attempts = 0 WHERE username = $1', [user.username]);
-
-    const { password_hash, ...safeUser } = user;
 
     // Three ways to skip the code:
     //   1. the account is exempt (bypass_2fa),
@@ -303,12 +438,12 @@ router.post('/login', async (req, res) => {
     if (user.bypass_2fa || !twoFactorOn) {
       const why = user.bypass_2fa ? '2FA bypassed for this account' : '2FA disabled system-wide by admin';
       await logEvent('success', `User "${username}" logged in directly (${why}).`);
-      return res.json({ success: true, requiresOTP: false, user: safeUser, token: issueToken(user) });
+      return signIn(req, res, user);
     }
 
     if (await isDeviceTrusted(user.username, deviceToken)) {
       await logEvent('success', `User "${username}" logged in from a device already verified by OTP.`);
-      return res.json({ success: true, requiresOTP: false, user: safeUser, token: issueToken(user) });
+      return signIn(req, res, user);
     }
 
     await pruneExpired();
@@ -341,7 +476,7 @@ router.post('/login', async (req, res) => {
       success: true,
       requiresOTP: true,
       username: user.username,
-      email: user.email,
+      email: maskEmail(user.email),
       mailFailed: !mail.sent,
       error: mail.sent
         ? undefined
@@ -359,7 +494,7 @@ router.post('/login', async (req, res) => {
 //
 // A correct code both signs the user in and registers this browser as trusted,
 // so the next login within the trust window needs no code — and no email.
-router.post('/verify-otp', async (req, res) => {
+router.post('/verify-otp', loginThrottle, async (req, res) => {
   const { username, otp } = req.body;
   if (!username || !otp) {
     return res.json({ success: false, error: 'Username and OTP are required.' });
@@ -368,11 +503,12 @@ router.post('/verify-otp', async (req, res) => {
   try {
     // Look up the real username so the HMAC matches regardless of typed case.
     const userRes = await pool.query(
-      'SELECT id, username, name, role, region, email, email2, email3, mobile, energy_category, locked, preferred_landing, bypass_2fa, can_upload_cycle_data, wbes_acronym, qca_name FROM users WHERE LOWER(username) = LOWER($1)',
+      'SELECT username, role, region, locked FROM users WHERE LOWER(username) = LOWER($1)',
       [username]
     );
     if (userRes.rows.length === 0) {
-      return authFailure(res, { success: false, error: 'User not found.' });
+      // Same wording as a code that has run out, so this confirms nothing.
+      return authFailure(res, { success: false, error: 'That code has expired or was already used. Please request a new one.' });
     }
     const user = userRes.rows[0];
     setContextRegion(user.region);
@@ -384,24 +520,20 @@ router.post('/verify-otp', async (req, res) => {
     }
 
     if (user.locked) {
-      return authFailure(res, { success: false, error: 'Your account is locked. Please contact the Admin.' });
+      return authFailure(res, { success: false, error: LOCKED });
     }
 
     // Trust this browser from here on, so the next sign-in costs no email.
+    // The proof lives in an HttpOnly cookie the page cannot read.
     const deviceToken = await rememberDevice(user.username, req.get('user-agent'));
     const days = await trustDays();
+    if (deviceToken) setDeviceCookie(res, deviceToken, days);
 
     await logEvent('success',
       `OTP verified! User "${user.username}" successfully logged in.`
       + (deviceToken ? ` This device is trusted for ${days} day(s).` : ''));
 
-    return res.json({
-      success: true,
-      user,
-      token: issueToken(user),
-      deviceToken,
-      deviceTrustDays: deviceToken ? days : 0,
-    });
+    return signIn(req, res, user, { deviceTrustDays: deviceToken ? days : 0 });
   } catch (err) {
     console.error('[AUTH /verify-otp]', err);
     return res.status(500).json({ success: false, error: 'Server error during OTP verification.' });
@@ -420,7 +552,7 @@ router.post('/verify-otp', async (req, res) => {
 // reply is identical whether or not the account exists, so the endpoint cannot
 // be used to enumerate usernames — or to make the portal send mail to an
 // address the caller picked.
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', formLimiter, requireCaptcha, async (req, res) => {
   const { username } = req.body;
   if (!username) {
     return res.status(400).json({ success: false, error: 'Username is required.' });
@@ -502,13 +634,13 @@ router.post('/forgot-password', async (req, res) => {
 // choose here is their own, so nothing usable is ever sent by email. Every
 // trusted device for the account is dropped: whoever the reset is protecting
 // against must not keep a browser that skips the OTP.
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', loginThrottle, unsealPasswords('password'), async (req, res) => {
   const { username, otp, password } = req.body || {};
   if (!username || !otp || !password) {
     return res.status(400).json({ success: false, error: 'Username, code and new password are all required.' });
   }
 
-  const policyError = validatePassword(password);
+  const policyError = validatePassword(password, username);
   if (policyError) {
     return res.status(400).json({ success: false, error: policyError });
   }
@@ -532,11 +664,19 @@ router.post('/reset-password', async (req, res) => {
       return authFailure(res, { success: false, error: check.error });
     }
 
+    // The code is spent either way; a reused password just means choosing again.
+    const reused = await reuseError(user.username, password);
+    if (reused) return res.status(400).json({ success: false, error: `${reused} Please request a new code and try again.` });
+
     const hash = await bcrypt.hash(password, 10);
+    await rememberCurrentPassword(user.username);
     await pool.query(
-      'UPDATE users SET password_hash = $1, failed_attempts = 0, locked = FALSE, locked_at = NULL WHERE username = $2',
+      `UPDATE users SET password_hash = $1, failed_attempts = 0, locked = FALSE, locked_at = NULL,
+                        must_change_password = FALSE
+        WHERE username = $2`,
       [hash, user.username]
     );
+    await endUserSessions(user.username, 'password changed');
     const dropped = await forgetDevices(user.username);
     await resetAbuse.clearOnSuccess(req.ip);   // an honest reset lifts the counter
 
@@ -554,29 +694,21 @@ router.post('/reset-password', async (req, res) => {
   }
 });
 
-// POST /api/auth/logout — revoke the caller's token
-// Tokens are stateless and signed, so signing out has to record the token id
-// until it would have expired anyway; requireAuth refuses anything listed.
-// Mounted with requireAuth in index.js so req.token is populated.
+// POST /api/auth/logout — end the caller's session
+// The session row is closed, so the token naming it is refused from now on
+// even if a copy survives somewhere, and the cookie is cleared. Mounted with
+// requireAuth in index.js so req.token is populated.
 router.post('/logout', async (req, res) => {
+  clearSessionCookie(res);
   try {
-    const claims = req.token;
-    if (claims?.jti) {
-      await pool.query(
-        `INSERT INTO revoked_tokens (jti, username, expires_at)
-         VALUES ($1, $2, to_timestamp($3 / 1000.0))
-         ON CONFLICT (jti) DO NOTHING`,
-        [claims.jti, req.auth.username, claims.exp]
-      );
-      await logEvent('info', `User "${req.auth.username}" signed out; session revoked.`);
-    }
+    await endSession(req.token?.jti, 'signed out');
+    await logEvent('info', `User "${req.auth.username}" signed out; session ended.`);
     await pruneExpired();
-    res.json({ success: true });
   } catch (err) {
     console.error('[AUTH /logout]', err);
-    // Never block a sign-out: the client clears its copy regardless.
-    res.json({ success: true });
   }
+  // Never block a sign-out.
+  res.json({ success: true });
 });
 
 // POST /api/auth/register — self-service registration
@@ -588,7 +720,7 @@ router.post('/logout', async (req, res) => {
 //
 // The WBES acronym given here is final — it identifies the plant, and neither
 // the applicant nor the approving admin can change it afterwards.
-router.post('/register', async (req, res) => {
+router.post('/register', formLimiter, requireCaptcha, unsealPasswords('password'), async (req, res) => {
   const { name, role, email, mobile, password, wbes_acronym, qca_name } = req.body || {};
 
   // The acronym is the anchor: it must be one the RLDC has already registered,
@@ -614,6 +746,11 @@ router.post('/register', async (req, res) => {
   const passwordError = validatePassword(password);
   if (passwordError) {
     return res.status(400).json({ error: passwordError });
+  }
+
+  const emailError = disposableEmailError(email);
+  if (emailError) {
+    return res.status(400).json({ error: emailError });
   }
 
   const cleanAcronym = wbes_acronym.trim().toUpperCase();
@@ -648,6 +785,9 @@ router.post('/register', async (req, res) => {
     if (!cleanUsername) {
       return res.status(400).json({ error: 'Could not build a username from that acronym.' });
     }
+    // The username is known only now; a password built from it is refused.
+    const nameError = validatePassword(password, cleanUsername);
+    if (nameError) return res.status(400).json({ error: nameError });
     // A renewable regional entity gates as its own type, RENEWABLE — distinct
     // from a conventional regional entity and from an embedded-in-state renewable.
     const signupType = deriveSignupType(entity.rows[0].utility_type, entity.rows[0].generator_type);
@@ -747,11 +887,11 @@ router.post('/register', async (req, res) => {
 // is not reaching them, which is the common case: the portal sits behind an
 // IP allow-list on an operational network and mail is the fragile part. No
 // password changes here — the request goes into a queue, and an administrator
-// approving it is what resets the account to the default password.
+// approving it sets a temporary password they type and pass on themselves.
 //
 // The reply is identical whether or not the account exists, so this cannot be
 // used to find out which usernames are real.
-router.post('/request-password-reset', async (req, res) => {
+router.post('/request-password-reset', formLimiter, requireCaptcha, async (req, res) => {
   const { username, reason } = req.body || {};
   if (!username || !String(username).trim()) {
     return res.status(400).json({ success: false, error: 'Username is required.' });

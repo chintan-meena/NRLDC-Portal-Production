@@ -15,7 +15,7 @@
  *  1000 discrepancies — spread over the last few months, in every status,
  *                       with attachments that really exist on disk
  *
- * Every account signs in with the standard default password and has OTP
+ * Every account signs in with one generated password (printed at the end) and has OTP
  * bypassed, so the portal is usable without a working mail server.
  *
  * This REPLACES existing non-admin users and all discrepancies. Admin
@@ -30,7 +30,10 @@ const bcrypt = require('bcryptjs');
 const ExcelJS = require('exceljs');
 const pool = require('./db');
 const { withTransaction } = require('./db');
-const { DEFAULT_PASSWORD } = require('./utils/password');
+const { generateCompliantPassword } = require('./utils/password');
+
+// Fresh for each run unless SEED_PASSWORD is set; printed at the end.
+const SEED_PASSWORD = process.env.SEED_PASSWORD || generateCompliantPassword(14);
 const { condense } = require('./utils/timeBlocks');
 const { DISCREPANCY_TYPES } = require('./utils/discrepancyTypes');
 
@@ -287,7 +290,7 @@ async function confirm() {
 // ─── Main ───────────────────────────────────────────────────────────────────
 
 async function main() {
-  refuseInProduction('This deletes every non-admin user and every discrepancy, then loads\n  150 demo accounts that all share the password "Password@123" with OTP off.');
+  refuseInProduction('This deletes every non-admin user and every discrepancy, then loads\n  150 demo accounts that all share one password with OTP off.');
   if (!(await confirm())) {
     console.log('Aborted. Nothing was changed.');
     return;
@@ -295,7 +298,7 @@ async function main() {
 
   console.time('demo data');
   const rePlants = buildRePlants(124);
-  const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
 
   // ── Attachment files on disk ──────────────────────────────────────────────
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -512,7 +515,7 @@ async function main() {
   console.log(`    independent RE  : ${s.re_users - s.managed_plants}`);
   console.log(`    discrepancies   : ${s.discrepancies}  (${statuses.rows.map(r => `${r.status} ${r.n}`).join(', ')})`);
   console.log('');
-  console.log(`    The ${Number(s.plant_users) + Number(s.qcas)} accounts created above sign in with:  ${DEFAULT_PASSWORD}`);
+  console.log(`    The ${Number(s.plant_users) + Number(s.qcas)} accounts created above sign in with:  ${SEED_PASSWORD}`);
   console.log('');
   console.log('    Admin accounts were NOT touched — they keep whatever password');
   console.log('    they already had. Existing admins:');

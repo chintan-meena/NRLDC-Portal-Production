@@ -71,15 +71,16 @@ function sign(payloadB64) {
 /**
  * Issue a token for a user row.
  *
- * Each token carries a unique id (jti) so that a single logout can revoke that
- * one session without disturbing the user's other devices.
+ * The token's id (jti) is the session id from auth/sessions.js, which is what
+ * lets the server end that one session — on logout, after inactivity, or when
+ * the user signs in elsewhere — without disturbing anything else.
  */
-function issueToken(user) {
+function issueToken(user, sessionId) {
   const payload = {
     u: user.username,
     r: user.role,
     g: user.region,
-    jti: crypto.randomBytes(16).toString('hex'),
+    jti: sessionId,
     exp: Date.now() + TOKEN_TTL_MS,
   };
   const payloadB64 = b64url(JSON.stringify(payload));
@@ -90,8 +91,9 @@ function issueToken(user) {
  * Verify a token's signature and expiry. Returns { username, role, region, jti, exp }
  * or null when the token is malformed, tampered with, or expired.
  *
- * This says nothing about revocation — the auth middleware checks that against
- * the revoked_tokens table, because it needs the database.
+ * This says nothing about whether the session is still open — the auth
+ * middleware checks that against the sessions table, because it needs the
+ * database.
  */
 function verifyToken(token) {
   if (typeof token !== 'string') return null;

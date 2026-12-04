@@ -10,7 +10,8 @@ const { originalFilename } = require('../utils/filenames');
 const path = require('path');
 const fs = require('fs');
 const { createUploader } = require('../config/uploads');
-const archiver = require('archiver');
+// archiver 8 exports classes; the old archiver('zip') call threw.
+const { ZipArchive } = require('archiver');
 
 // Ensure upload folder exists
 const uploadsDir = path.join(__dirname, '../upload');
@@ -30,7 +31,13 @@ async function requireFeatureEnabled(req, res, next) {
   try {
     // Regional: one despatch centre can retire Cycle Data without affecting
     // the others.
-    const enabled = await getBoolean('feature_cycle_data', req.auth?.region, true);
+    // The switch is per region. A national account belongs to none and reads
+    // every region, so one region's switch does not close the screen for it —
+    // falling back to the default region's switch showed it a tab that only
+    // ever answered "switched off".
+    const enabled = req.auth?.region
+      ? await getBoolean('feature_cycle_data', req.auth.region, true)
+      : true;
     if (!enabled) {
       return res.status(403).json({ error: 'The Cycle Data feature is currently switched off by the administrator.' });
     }
@@ -76,7 +83,7 @@ router.post('/upload', handleUploadErrors(upload.single('file')), async (req, re
     res.status(201).json(result.rows[0]);
   } catch (err) {
     console.error('[CYCLE UPLOAD ERROR]', err);
-    res.status(500).json({ error: 'Failed to record cycle data upload: ' + err.message });
+    res.status(500).json({ error: 'Failed to record the cycle data upload.' });
   }
 });
 
@@ -139,6 +146,12 @@ router.get('/download-zip', requireAdmin, async (req, res) => {
   if (!fromDate || !toDate) {
     return res.status(400).json({ error: 'From Date and To Date parameters are mandatory.' });
   }
+  // They end up in a SQL parameter and in the download's filename header;
+  // anything but a plain date is refused rather than passed along.
+  const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+  if (!ISO_DATE.test(String(fromDate)) || !ISO_DATE.test(String(toDate))) {
+    return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD form.' });
+  }
 
   try {
     // Find files that overlap with selected range
@@ -158,17 +171,20 @@ router.get('/download-zip', requireAdmin, async (req, res) => {
     const result = await pool.query(query, params);
 
     if (result.rows.length === 0) {
-      return res.status(404).send('No cycle data files found in selected date range.');
+      return res.status(404).json({ error: 'No cycle data files found in selected date range.' });
     }
 
     const zipName = `cycle_data_report_${fromDate}_to_${toDate}.zip`;
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename=${zipName}`);
 
-    const archive = archiver('zip', { zlib: { level: 9 } });
+    const archive = new ZipArchive({ zlib: { level: 9 } });
     archive.on('error', (err) => {
       console.error('[ZIP STREAM ERROR]', err);
-      res.status(500).send('Error compiling archive.');
+      // Part of the zip may already be on its way; all that can be done then
+      // is to cut the download short.
+      if (res.headersSent) res.destroy();
+      else res.status(500).json({ error: 'Failed to compile the zip file.' });
     });
 
     archive.pipe(res);
@@ -186,7 +202,7 @@ router.get('/download-zip', requireAdmin, async (req, res) => {
     await archive.finalize();
   } catch (err) {
     console.error('[CYCLE ZIP DOWNLOAD]', err);
-    res.status(500).send('Failed to compile zip file: ' + err.message);
+    res.status(500).json({ error: 'Failed to compile the zip file.' });
   }
 });
 

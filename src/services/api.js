@@ -3,76 +3,172 @@
  * Replaces the old localStorage-based db.js.
  * All functions call the Express/PostgreSQL backend at /api/*.
  *
- * Every request carries the bearer token issued at login; the backend
- * establishes who the caller is from that token alone.
+ * The session lives in an HttpOnly cookie the server sets at sign-in. This
+ * page never sees it, stores it, or sends it by hand — the browser attaches it
+ * to same-origin requests — so a script injected into the page has no token to
+ * steal. The same goes for the trusted-device proof that lets a browser skip
+ * the OTP. Nothing about the session is kept in localStorage.
  */
 
 const BASE = '/api';
-const TOKEN_KEY = 'nrldc_session_token';
-// Proof that this browser has already passed an OTP. It outlives the session
-// token deliberately — that is the whole point: signing out and back in the
-// next morning should not cost another email.
-const DEVICE_KEY = 'nrldc_device_token';
 
-// ─── Session token ───────────────────────────────────────────────────────────
-// Every authenticated request carries the bearer token issued at login. The
-// backend derives the caller's identity from it, so no endpoint trusts a
-// username sent in a body or query string.
+// Every request says it comes from this app. The server refuses a POST
+// without it, which is what stops another site from submitting a form at the
+// API with this browser's cookie (cross-site request forgery).
+const APP_HEADERS = { 'X-Requested-With': 'XMLHttpRequest' };
 
-export const setAuthToken = (token) => {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-};
+/**
+ * The server ended the session — logout elsewhere, inactivity, or a sign-in
+ * from another browser. App.jsx listens for this and returns to the sign-in
+ * screen with the reason, rather than the page reloading and losing it.
+ */
+export const SESSION_ENDED_EVENT = 'nrldc:session-ended';
+// The account must choose its own password before it can do anything else.
+export const PASSWORD_CHANGE_EVENT = 'nrldc:password-change-required';
 
-export const getAuthToken = () => localStorage.getItem(TOKEN_KEY);
-
-export const clearAuthToken = () => {
-  localStorage.removeItem(TOKEN_KEY);
-};
-
-// Storage can be unavailable (private windows, blocked site data). Losing the
-// device token only costs one extra OTP, so every access fails quietly.
-const getDeviceToken = () => {
-  try { return localStorage.getItem(DEVICE_KEY); } catch { return null; }
-};
-
-const setDeviceToken = (token) => {
-  try { if (token) localStorage.setItem(DEVICE_KEY, token); } catch { /* one more OTP, no worse */ }
-};
-
-export const clearDeviceToken = () => {
-  try { localStorage.removeItem(DEVICE_KEY); } catch { /* nothing to do */ }
-};
-
-function authHeaders(extra = {}) {
-  const token = getAuthToken();
-  return token ? { Authorization: `Bearer ${token}`, ...extra } : { ...extra };
-}
-
-/** Clears the cached session and returns to the login screen. */
-function handleExpiredSession() {
-  clearAuthToken();
-  localStorage.removeItem('nrldc_session_user');
-  // A hard reload drops all in-memory state and lands on the login screen.
-  window.location.reload();
+function handleExpiredSession(message) {
+  window.dispatchEvent(new CustomEvent(SESSION_ENDED_EVENT, { detail: message }));
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-async function apiFetch(path, options = {}) {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: authHeaders({ 'Content-Type': 'application/json', ...(options.headers || {}) }),
-    ...options,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+/**
+ * Read a response as JSON without trusting it to be JSON.
+ *
+ * A proxy error page or a 405 from something in front of the API is HTML, and
+ * res.json() on it threw the browser's own parser error straight onto the
+ * login screen ("JSON.parse: expected double-quoted property name…"), which
+ * the security audit reported as improper error handling (VAPT finding 6).
+ * Anything unreadable now becomes a plain message that names no internals.
+ */
+async function parseBody(res) {
+  try {
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    return data && typeof data === 'object' ? data : null;
+  } catch {
+    return null;
+  }
+}
 
+async function readResponse(res) {
+  const data = await parseBody(res);
+  if (data === null) {
+    throw new Error(res.ok
+      ? 'The server sent an unexpected response. Please try again.'
+      : `The request could not be completed (error ${res.status}). Please try again.`);
+  }
+  if (!res.ok) throw new Error(data.error || `The request could not be completed (error ${res.status}).`);
+  return data;
+}
+
+async function send(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch {
+    throw new Error('Could not reach the server. Check your connection and try again.');
+  }
+}
+
+/**
+ * Options beyond fetch's own:
+ *   background — this is polling, not the user doing something, so it must
+ *                not keep the session alive past its inactivity limit.
+ *   quiet401   — a 401 is an answer, not an event (the start-up session check).
+ */
+async function apiFetch(path, options = {}) {
+  const { background, quiet401, headers, body, ...rest } = options;
+  const res = await send(`${BASE}${path}`, {
+    ...rest,
+    credentials: 'same-origin',
+    headers: {
+      ...APP_HEADERS,
+      'Content-Type': 'application/json',
+      ...(background ? { 'X-Activity': 'background' } : {}),
+      ...(headers || {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return handleStatus(res, { quiet401 });
+}
+
+async function handleStatus(res, { quiet401 = false } = {}) {
   if (res.status === 401) {
-    handleExpiredSession();
-    throw new Error('Your session has expired. Please log in again.');
+    const data = await parseBody(res);
+    const message = data?.error || 'Your session has expired. Please sign in again.';
+    if (!quiet401) handleExpiredSession(message);
+    throw new Error(message);
+  }
+  if (res.status === 403) {
+    const data = await parseBody(res);
+    if (data?.mustChangePassword) window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_EVENT));
+    throw new Error(data?.error || 'You do not have permission to do that.');
+  }
+  return readResponse(res);
+}
+
+/** A multipart upload: same handling as apiFetch, but the body is FormData. */
+async function uploadForm(path, formData) {
+  const res = await send(`${BASE}${path}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { ...APP_HEADERS },   // no Content-Type: the browser sets the multipart boundary
+    body: formData,
+  });
+  return handleStatus(res);
+}
+
+// ─── Password sealing ────────────────────────────────────────────────────────
+// Passwords never leave the browser as typed (VAPT finding 1). Each one is
+// encrypted with the server's public key together with a single-use nonce, so
+// what crosses the wire is useless to anyone reading it and cannot be replayed.
+// See server/auth/sealing.js for the other half.
+
+const SEALED_PREFIX = 'sealed:v1:';
+// RSA-OAEP with a 2048-bit key and SHA-256 carries at most 190 bytes.
+const MAX_SEALED_BYTES = 190;
+
+const base64ToBytes = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+const bytesToBase64 = (buffer) => {
+  let binary = '';
+  for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+};
+
+/**
+ * Seal the non-empty fields of `fields` with one challenge. Returns an object
+ * with the same keys, each holding its sealed value; empty fields are left out.
+ */
+async function sealPasswords(fields) {
+  const names = Object.keys(fields).filter(name => fields[name]);
+  if (names.length === 0) return {};
+
+  if (!window.crypto?.subtle) {
+    throw new Error('This page needs a secure connection. Please open the portal using its https:// address.');
   }
 
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  const challenge = await apiFetch('/auth/challenge', { cache: 'no-store' });
+  const key = await window.crypto.subtle.importKey(
+    'spki', base64ToBytes(challenge.publicKey),
+    { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']
+  );
+
+  const sealed = {};
+  for (const name of names) {
+    const plain = new TextEncoder().encode(JSON.stringify({ p: fields[name], n: challenge.nonce }));
+    if (plain.length > MAX_SEALED_BYTES) {
+      throw new Error('That password is too long. Please use 64 characters or fewer.');
+    }
+    const cipher = await window.crypto.subtle.encrypt({ name: 'RSA-OAEP' }, key, plain);
+    sealed[name] = SEALED_PREFIX + bytesToBase64(cipher);
+  }
+  return sealed;
+}
+
+/** `body` with its password fields replaced by sealed ones. */
+async function withSealedPasswords(body, ...fields) {
+  const picked = Object.fromEntries(fields.map(f => [f, body[f]]));
+  return { ...body, ...(await sealPasswords(picked)) };
 }
 
 /**
@@ -82,11 +178,10 @@ async function apiFetch(path, options = {}) {
  * access logs.
  */
 export const downloadFile = async (path, fallbackName = 'download') => {
-  const res = await fetch(`${BASE}${path}`, { headers: authHeaders() });
+  const res = await send(`${BASE}${path}`, { credentials: 'same-origin', headers: { ...APP_HEADERS } });
 
   if (res.status === 401) {
-    handleExpiredSession();
-    throw new Error('Your session has expired. Please log in again.');
+    await handleStatus(res);
   }
   if (!res.ok) {
     let message = `Download failed (HTTP ${res.status})`;
@@ -126,37 +221,47 @@ export const getConfig = async () => {
 
 export const updateConfig = async (newConfig) => {
   cachedConfig = null;
-  return apiFetch('/config', { method: 'PATCH', body: newConfig });
+  // smtpPass, when typed, travels sealed; left blank, the server keeps the stored one.
+  return apiFetch('/config/update', { method: 'POST', body: await withSealedPasswords(newConfig, 'smtpPass') });
 };
 
 export const testSMTPSettings = async (settings) => {
-  return apiFetch('/config/test-smtp', { method: 'POST', body: settings });
+  return apiFetch('/config/test-smtp', { method: 'POST', body: await withSealedPasswords(settings, 'smtpPass') });
 };
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
+/** A CAPTCHA picture for one of the public forms: { enabled, captchaId, image }. */
+export const getCaptcha = async () => apiFetch('/auth/captcha', { cache: 'no-store' });
+
 /**
- * Step one. Sends whatever device token this browser holds: if the server
- * still recognises it, the login completes here with no OTP and no email.
+ * Who is signed in, from the session cookie — or null. Called once at start-up
+ * so a reload carries on where it was without keeping anything in storage.
  */
-export const loginStep1 = async (username, password) => {
-  const result = await apiFetch('/auth/login', {
-    method: 'POST',
-    body: { username, password, deviceToken: getDeviceToken() },
-  });
-  if (result.token) setAuthToken(result.token);
-  return result;
+export const getSession = async () => {
+  try {
+    const { user } = await apiFetch('/auth/session', { quiet401: true });
+    return user || null;
+  } catch {
+    return null;
+  }
 };
 
 /**
- * Step two. A correct code also returns a device token, which this browser
- * keeps so the next sign-in within the trust window needs no code.
+ * Step one. If this browser holds a still-trusted device cookie, the server
+ * completes the sign-in here with no OTP and no email. `captcha` is
+ * { captchaId, captcha } from the CAPTCHA on the form.
  */
+export const loginStep1 = async (username, password, captcha) => {
+  return apiFetch('/auth/login', {
+    method: 'POST',
+    body: { username, ...(await sealPasswords({ password })), ...captcha },
+  });
+};
+
+/** Step two. A correct code signs in and, server-side, trusts this browser. */
 export const verifyOTP = async (username, otp) => {
-  const result = await apiFetch('/auth/verify-otp', { method: 'POST', body: { username, otp } });
-  if (result.token) setAuthToken(result.token);
-  if (result.deviceToken) setDeviceToken(result.deviceToken);
-  return result;
+  return apiFetch('/auth/verify-otp', { method: 'POST', body: { username, otp } });
 };
 
 /**
@@ -169,7 +274,7 @@ export const verifyOTP = async (username, otp) => {
  * to approve — not an account — so no token is involved.
  */
 export const registerAccount = async (payload) => {
-  return apiFetch('/auth/register', { method: 'POST', body: payload });
+  return apiFetch('/auth/register', { method: 'POST', body: await withSealedPasswords(payload, 'password') });
 };
 
 /**
@@ -195,7 +300,7 @@ export const getRegistrations = async (status = 'ALL') => {
  */
 export const processRegistration = async (id, status, note = '', edits = null) => {
   return apiFetch(`/users/registrations/${id}/process`, {
-    method: 'PATCH',
+    method: 'POST',
     body: edits && Object.keys(edits).length > 0 ? { status, note, edits } : { status, note },
   });
 };
@@ -204,10 +309,10 @@ export const processRegistration = async (id, status, note = '', edits = null) =
  * Ask an administrator to reset a password. Public — the caller is locked out,
  * so there is no token. Nothing changes until an admin approves it.
  */
-export const requestPasswordReset = async (username, reason = '') => {
+export const requestPasswordReset = async (username, reason = '', captcha = {}) => {
   return apiFetch('/auth/request-password-reset', {
     method: 'POST',
-    body: { username, reason },
+    body: { username, reason, ...captcha },
   });
 };
 
@@ -215,23 +320,18 @@ export const getPasswordResets = async (status = 'ALL') => {
   return apiFetch(`/users/password-resets?status=${encodeURIComponent(status)}`);
 };
 
-export const processPasswordReset = async (id, status, note = '') => {
+export const processPasswordReset = async (id, status, note = '', password = '') => {
   return apiFetch(`/users/password-resets/${id}/process`, {
-    method: 'PATCH',
-    body: { status, note },
+    method: 'POST',
+    body: await withSealedPasswords({ status, note, password }, 'password'),
   });
 };
 
 export const logout = async () => {
   try {
-    if (getAuthToken()) {
-      await apiFetch('/auth/logout', { method: 'POST' });
-    }
+    await apiFetch('/auth/logout', { method: 'POST', quiet401: true });
   } catch {
-    // Network or server error — sign out locally regardless.
-  } finally {
-    clearAuthToken();
-    localStorage.removeItem('nrldc_session_user');
+    // Already ended, or the network is down — the screen signs out regardless.
   }
 };
 
@@ -242,36 +342,38 @@ export const getUsers = async () => {
 };
 
 export const registerUser = async (userData) => {
-  return apiFetch('/users', { method: 'POST', body: userData });
+  return apiFetch('/users', { method: 'POST', body: await withSealedPasswords(userData, 'password') });
 };
 
 export const toggleUserLock = async (username) => {
-  return apiFetch(`/users/${encodeURIComponent(username)}/lock`, { method: 'PATCH' });
+  return apiFetch(`/users/${encodeURIComponent(username)}/lock`, { method: 'POST' });
 };
 
 export const changeProfileSettings = async (username, profileDataOrPassword) => {
   const body = typeof profileDataOrPassword === 'string' ? { password: profileDataOrPassword } : profileDataOrPassword;
   return apiFetch(`/users/${encodeURIComponent(username)}/profile`, {
-    method: 'PATCH',
-    body: body,
+    method: 'POST',
+    body: await withSealedPasswords(body, 'password', 'currentPassword'),
   });
 };
 
 export const toggleUserBypass2FA = async (username) => {
-  return apiFetch(`/users/${encodeURIComponent(username)}/bypass-2fa`, { method: 'PATCH' });
+  return apiFetch(`/users/${encodeURIComponent(username)}/bypass-2fa`, { method: 'POST' });
 };
 
-export const resetUserPasswordAdmin = async (username) => {
+/** Set a temporary password the admin typed; the user replaces it at sign-in. */
+export const resetUserPasswordAdmin = async (username, password) => {
   return apiFetch(`/users/${encodeURIComponent(username)}/reset-password`, {
-    method: 'POST'
+    method: 'POST',
+    body: await withSealedPasswords({ password }, 'password'),
   });
 };
 
 /** Ask for a reset code by email. No second code is sent while one is live. */
-export const forgotPassword = async (username) => {
+export const forgotPassword = async (username, captcha) => {
   return apiFetch('/auth/forgot-password', {
     method: 'POST',
-    body: { username }
+    body: { username, ...captcha }
   });
 };
 
@@ -281,12 +383,10 @@ export const forgotPassword = async (username) => {
  * stale device token goes too.
  */
 export const resetPasswordWithCode = async (username, otp, password) => {
-  const result = await apiFetch('/auth/reset-password', {
+  return apiFetch('/auth/reset-password', {
     method: 'POST',
-    body: { username, otp, password },
+    body: { username, otp, ...(await sealPasswords({ password })) },
   });
-  if (result.success) clearDeviceToken();
-  return result;
 };
 
 // ─── Trusted devices and the mail budget ─────────────────────────────────────
@@ -296,9 +396,7 @@ export const getTrustedDevices = async (username) => {
 };
 
 export const revokeTrustedDevices = async (username) => {
-  const result = await apiFetch(`/users/${encodeURIComponent(username)}/devices`, { method: 'DELETE' });
-  clearDeviceToken();
-  return result;
+  return apiFetch(`/users/${encodeURIComponent(username)}/devices/revoke`, { method: 'POST' });
 };
 
 // ─── Trades and consent ─────────────────────────────────────────────────────
@@ -315,14 +413,14 @@ export const searchWbesDirectory = async (search, region) => {
 // The seller's region answers: 'consent' or 'refuse'.
 export const decideConsent = async (reqNo, decision, remark) =>
   apiFetch(`/discrepancies/${encodeURIComponent(reqNo)}/consent`, {
-    method: 'PATCH', body: { decision, remark },
+    method: 'POST', body: { decision, remark },
   });
 
 // The buyer's region writes down consent obtained off the portal. The remark
 // is mandatory — it is the only evidence the ticket will carry.
 export const recordOfflineConsent = async (reqNo, remark, files) =>
   apiFetch(`/discrepancies/${encodeURIComponent(reqNo)}/offline-consent`, {
-    method: 'PATCH', body: { remark, files },
+    method: 'POST', body: { remark, files },
   });
 
 // The consenting region closes a trade whose correcting region has no admin on
@@ -330,7 +428,7 @@ export const recordOfflineConsent = async (reqNo, remark, files) =>
 // is the only record that the correcting region's fix was coordinated offline.
 export const resolveUnmannedCorrector = async (reqNo, remark, files) =>
   apiFetch(`/discrepancies/${encodeURIComponent(reqNo)}/resolve-unmanned-corrector`, {
-    method: 'PATCH', body: { remark, files },
+    method: 'POST', body: { remark, files },
   });
 
 // ─── Regions (national level) ────────────────────────────────────────────────
@@ -344,10 +442,10 @@ export const runSimulation = async (payload) =>
 export const getRegions = async () => apiFetch('/regions');
 
 export const createRegion = async (payload) =>
-  apiFetch('/regions', { method: 'POST', body: payload });
+  apiFetch('/regions', { method: 'POST', body: await withSealedPasswords(payload, 'adminPassword') });
 
 export const updateRegion = async (acronym, changes) =>
-  apiFetch(`/regions/${encodeURIComponent(acronym)}`, { method: 'PATCH', body: changes });
+  apiFetch(`/regions/${encodeURIComponent(acronym)}/update`, { method: 'POST', body: changes });
 
 export const getRegionUsers = async (acronym) =>
   apiFetch(`/regions/${encodeURIComponent(acronym)}/users`);
@@ -355,7 +453,7 @@ export const getRegionUsers = async (acronym) =>
 // Give a region an administrator it does not have. National-level: a region
 // without one cannot create its own users, so nobody inside it can fix it.
 export const addRegionAdmin = async (acronym, payload) =>
-  apiFetch(`/regions/${encodeURIComponent(acronym)}/admins`, { method: 'POST', body: payload });
+  apiFetch(`/regions/${encodeURIComponent(acronym)}/admins`, { method: 'POST', body: await withSealedPasswords(payload, 'adminPassword') });
 
 // Raise an account that already belongs to the region to administer it — the
 // recovery path when a region has its users but no administrator.
@@ -365,23 +463,23 @@ export const promoteRegionAdmin = async (acronym, username) =>
 // Remove an administrator (demote to a regular user; ?hard deletes an unused
 // bootstrap admin outright, falling back to demote if it is referenced).
 export const removeRegionAdmin = async (acronym, username, { hard = false } = {}) =>
-  apiFetch(`/regions/${encodeURIComponent(acronym)}/admins/${encodeURIComponent(username)}${hard ? '?hard=1' : ''}`,
-    { method: 'DELETE' });
+  apiFetch(`/regions/${encodeURIComponent(acronym)}/admins/${encodeURIComponent(username)}/delete${hard ? '?hard=1' : ''}`,
+    { method: 'POST' });
 
 export const getMailUsage = async () => {
   return apiFetch('/config/mail-usage');
 };
 
 export const updateUserAdmin = async (username, userData) => {
-  return apiFetch(`/users/${encodeURIComponent(username)}`, {
-    method: 'PATCH',
-    body: userData,
+  return apiFetch(`/users/${encodeURIComponent(username)}/update`, {
+    method: 'POST',
+    body: await withSealedPasswords(userData, 'password'),
   });
 };
 
 export const updateAdminPreference = async (username, preferredLanding) => {
   return apiFetch(`/users/${encodeURIComponent(username)}/landing`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { preferredLanding },
   });
 };
@@ -389,14 +487,7 @@ export const updateAdminPreference = async (username, preferredLanding) => {
 // ─── Discrepancies ────────────────────────────────────────────────────────────
 
 export const uploadFiles = async (formData) => {
-  const res = await fetch(`${BASE}/discrepancies/upload`, {
-    method: 'POST',
-    headers: authHeaders(),   // no Content-Type: the browser sets the multipart boundary
-    body: formData,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  return uploadForm('/discrepancies/upload', formData);
 };
 
 export const getDiscrepancies = async (params = {}) => {
@@ -442,7 +533,7 @@ export const createDiscrepancy = async (username, correctionDate, timeBlocks, re
  */
 export const processDiscrepancy = async (reqNo, status, comment, adminFiles, rejectionReason, flagged = false, flagNote = '') => {
   return apiFetch(`/discrepancies/${reqNo}/process`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { status, comment, adminFiles, rejectionReason, flagged, flagNote },
   });
 };
@@ -457,19 +548,20 @@ export const getFlaggedTracker = async ({ days = 30, fromDate, toDate } = {}) =>
 
 export const reRaiseDiscrepancy = async (reqNo, username, requestContent, discrepancyType, files) => {
   return apiFetch(`/discrepancies/${reqNo}/reraise`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { username, requestContent, discrepancyType, files },
   });
 };
 
 // ─── Logs ─────────────────────────────────────────────────────────────────────
 
-export const getLogs = async () => {
-  return apiFetch('/logs');
+/** `background` for the automatic refresh, so watching logs is not activity. */
+export const getLogs = async ({ background = false } = {}) => {
+  return apiFetch('/logs', { background });
 };
 
 export const clearLogs = async () => {
-  await apiFetch('/logs', { method: 'DELETE' });
+  await apiFetch('/logs/clear', { method: 'POST' });
   return [];
 };
 
@@ -503,35 +595,28 @@ export const createOutage = async (outageData) => {
 
 export const processOutageAdmin = async (id, status) => {
   return apiFetch(`/outages/${id}/process`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { status }
   });
 };
 
 export const updateOutageAdmin = async (id, outageData) => {
-  return apiFetch(`/outages/${id}`, {
-    method: 'PATCH',
+  return apiFetch(`/outages/${id}/update`, {
+    method: 'POST',
     body: outageData
   });
 };
 
 export const deleteOutageAdmin = async (id) => {
-  return apiFetch(`/outages/${id}`, {
-    method: 'DELETE'
+  return apiFetch(`/outages/${id}/delete`, {
+    method: 'POST'
   });
 };
 
 // ─── Cycle Data ───────────────────────────────────────────────────────────────
 
 export const uploadCycleData = async (formData) => {
-  const res = await fetch(`${BASE}/cycle-data/upload`, {
-    method: 'POST',
-    headers: authHeaders(),   // no Content-Type: the browser sets the multipart boundary
-    body: formData,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  return uploadForm('/cycle-data/upload', formData);
 };
 
 // The backend scopes this to the authenticated caller; the argument is kept
@@ -589,13 +674,13 @@ export const batchRegisterWbesEntities = async (entries, region = null) => {
 
 /** Remove an acronym. Refused with 409 if anything references it. */
 export const deleteWbesEntity = async (acronym) => {
-  return apiFetch(`/users/wbes-entities/${encodeURIComponent(acronym)}`, { method: 'DELETE' });
+  return apiFetch(`/users/wbes-entities/${encodeURIComponent(acronym)}/delete`, { method: 'POST' });
 };
 
 /** Freeze or unfreeze an acronym. */
 export const setWbesEntityBlocked = async (acronym, blocked, reason = '') => {
   return apiFetch(`/users/wbes-entities/${encodeURIComponent(acronym)}/block`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { blocked, reason },
   });
 };
@@ -606,8 +691,8 @@ export const setWbesEntityBlocked = async (acronym, blocked, reason = '') => {
  * energy_category from the type.
  */
 export const updateWbesEntity = async (acronym, changes) => {
-  return apiFetch(`/users/wbes-entities/${encodeURIComponent(acronym)}`, {
-    method: 'PATCH',
+  return apiFetch(`/users/wbes-entities/${encodeURIComponent(acronym)}/update`, {
+    method: 'POST',
     body: changes,
   });
 };
@@ -616,14 +701,7 @@ export const updateWbesEntity = async (acronym, changes) => {
 // only. Pass a FormData carrying the file under "file". Each row lands in the
 // region its own Region column names.
 export const bulkUploadWbesEntities = async (formData) => {
-  const res = await fetch(`${BASE}/users/wbes-entities/bulk`, {
-    method: 'POST',
-    headers: authHeaders(),   // no Content-Type: the browser sets the multipart boundary
-    body: formData,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  return uploadForm('/users/wbes-entities/bulk', formData);
 };
 
 export const getUserAssignments = async (username) => {
@@ -638,8 +716,8 @@ export const createUserAssignment = async (username, wbes_acronym, from_date, to
 };
 
 export const updateUserAssignment = async (id, from_date, to_date = null) => {
-  return apiFetch(`/users/assignments/${id}`, {
-    method: 'PATCH',
+  return apiFetch(`/users/assignments/${id}/update`, {
+    method: 'POST',
     body: { from_date, to_date }
   });
 };
@@ -657,7 +735,7 @@ export const createTransferRequest = async (wbes_acronym, to_username, effective
 
 export const processTransferRequest = async (id, status) => {
   return apiFetch(`/users/transfer-requests/${id}/process`, {
-    method: 'PATCH',
+    method: 'POST',
     body: { status }
   });
 };

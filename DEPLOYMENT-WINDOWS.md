@@ -244,8 +244,21 @@ IIS terminates TLS on 443 and reverse-proxies to `127.0.0.1:8102`.
 4. **Add the reverse-proxy + redirect rules:** drop the ready
    [deploy/iis-web.config](deploy/iis-web.config) into the site's root folder as
    `web.config` (it contains the rewrite to `http://127.0.0.1:8102/` and the
-   80→443 redirect). ARR automatically adds the `X-Forwarded-For` header the rate
-   limiter relies on.
+   80→443 redirect), and copy [deploy/iis-error.html](deploy/iis-error.html) next
+   to it. ARR automatically adds the `X-Forwarded-For` header the rate limiter
+   relies on.
+
+   The same file carries the security-audit hardening, so keep it whole: only
+   GET, HEAD and POST are accepted, the `Server` and `X-Powered-By: ARR/3.0`
+   headers are removed, and errors IIS raises itself show the plain error page.
+   It needs the **URL Rewrite** module (already required) for the header removal.
+   Do not add security headers in IIS — the app sends them, and duplicates with
+   different values were themselves an audit finding. Check from outside:
+
+   ```powershell
+   curl.exe -sI https://<host>/                 # no Server / X-Powered-By lines
+   curl.exe -s -o NUL -w "%{http_code}" -X OPTIONS https://<host>/api/health   # 405
+   ```
 5. **Match upload size limits:** the app accepts file attachments; IIS caps request
    bodies at ~30 MB by default. If large WBES uploads return **413**, raise
    `maxAllowedContentLength` in `web.config` to match the app's own limit in
@@ -385,6 +398,7 @@ server respectively:
 | `logs` | `Get-Content C:\apps\nrldc-portal\logs\out.log -Wait` |
 | `migrate` | `node server\migrate.js` |
 | `harden` / `harden --fix` | `node server\harden.js` / `node server\harden.js --fix` |
+| `set-password <user>` | `node server\scripts\set-password.js <user>` — one-off password, printed once |
 | `seed` | `$env:NODE_ENV='development'; node server\seed.js` — **DROPS data**, test only |
 
 The remaining commands are raw SQL in `nrldc.sh`; run the same SQL against the DB
@@ -430,6 +444,32 @@ RETURNING username;
 ---
 
 ## 14. Upgrading
+
+### The security-audit release
+
+This release closes the September 2026 VAPT findings. On first deployment:
+
+1. `node server\migrate.js` (with `NODE_ENV=production`) — adds the session,
+   CAPTCHA and password-history tables. The server refuses to start until it has.
+2. Re-copy `deploy\iis-web.config` as the site's `web.config`, and copy
+   `deploy\iis-error.html` beside it (§6).
+3. In `server\.env`: `BEHIND_TLS=true` (marks the session cookie `Secure`), and
+   make sure `CAPTCHA=off`, `SINGLE_SESSION=false` and `EXPOSE_NODE_ID=true` are
+   **not** set.
+4. Run `node server\harden.js`. Its "Security audit settings" section must be
+   clean, and it lists every account still on the old shared password
+   `Password@123`, which sign-in now refuses.
+5. For each administrator on that list, set a one-off password:
+   `node server\scripts\set-password.js <username>` (prints it once; the
+   account must choose its own at next sign-in). Other users can use
+   *Forgot password?*, which emails a code.
+
+What users notice: everyone signs in again (sessions moved to an HttpOnly
+cookie); a CAPTCHA appears on sign-in, registration and recovery; sessions end
+after 30 minutes idle or when the account signs in elsewhere; there is no
+default password any more — admins type every temporary password and the user
+replaces it at first sign-in; the SMTP password is never shown again once saved.
+
 
 ```powershell
 git pull

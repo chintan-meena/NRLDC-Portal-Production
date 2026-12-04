@@ -1,13 +1,20 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { loginStep1, verifyOTP, forgotPassword, requestPasswordReset, resetPasswordWithCode } from '../services/db';
 import Register from './Register';
+import PasswordInput from './PasswordInput';
+import Captcha from './Captcha';
 import { ShieldCheck, ShieldAlert, KeyRound, User, Mail, MessageSquareText, HelpCircle, CheckCircle2, MonitorCheck } from 'lucide-react';
 import { RULES as PASSWORD_RULES, validatePassword } from '../utils/password';
 
-export default function Login({ onLoginSuccess }) {
+export default function Login({ onLoginSuccess, notice = '' }) {
   const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [errorMessage, setErrorMessage] = useState('');
+  // The password is read from the field at submit and never held in state, so
+  // it is gone from this page's memory as soon as the request is made.
+  const passwordRef = useRef(null);
+  const captchaRef = useRef(null);
+  const recoveryCaptchaRef = useRef(null);
+  // Why the last session ended (inactivity, signed in elsewhere), if it did.
+  const [errorMessage, setErrorMessage] = useState(notice);
   const [loading, setLoading] = useState(false);
 
   // OTP Verification States
@@ -34,6 +41,7 @@ export default function Login({ onLoginSuccess }) {
 
   const handleCredentialsSubmit = async (e) => {
     e.preventDefault();
+    const password = passwordRef.current?.value || '';
     if (!username.trim() || !password.trim()) {
       setErrorMessage('Please enter both username and password.');
       return;
@@ -43,7 +51,9 @@ export default function Login({ onLoginSuccess }) {
     setLoading(true);
 
     try {
-      const res = await loginStep1(username, password);
+      const res = await loginStep1(username, password, await captchaRef.current?.answer());
+      // Whatever the outcome, the typed password has done its job.
+      if (passwordRef.current) passwordRef.current.value = '';
       if (res.success) {
         if (res.requiresOTP) {
           setRequiresOtp(true);
@@ -57,9 +67,12 @@ export default function Login({ onLoginSuccess }) {
         setErrorMessage(res.error || 'Authentication failed');
       }
     } catch (err) {
+      if (passwordRef.current) passwordRef.current.value = '';
       setErrorMessage(err.message || 'An error occurred during login. Is the server running?');
     } finally {
       setLoading(false);
+      // Each picture is good for one attempt.
+      captchaRef.current?.refresh();
     }
   };
 
@@ -99,9 +112,10 @@ export default function Login({ onLoginSuccess }) {
     setLoading(true);
 
     try {
+      const captcha = await recoveryCaptchaRef.current?.answer();
       const res = recoveryRoute === 'admin'
-        ? await requestPasswordReset(recoveryUsername, recoveryReason)
-        : await forgotPassword(recoveryUsername);
+        ? await requestPasswordReset(recoveryUsername, recoveryReason, captcha)
+        : await forgotPassword(recoveryUsername, captcha);
       if (res.success) {
         setRecoverySuccess(res.message);
         if (recoveryRoute === 'email' && res.codeSent) {
@@ -120,6 +134,7 @@ export default function Login({ onLoginSuccess }) {
       setErrorMessage(err.message || 'Failed to submit password recovery request.');
     } finally {
       setLoading(false);
+      recoveryCaptchaRef.current?.refresh();
     }
   };
 
@@ -131,7 +146,7 @@ export default function Login({ onLoginSuccess }) {
       setErrorMessage('Enter the 6-digit code from the email.');
       return;
     }
-    const policyError = validatePassword(newPassword);
+    const policyError = validatePassword(newPassword, resetForUser);
     if (policyError) { setErrorMessage(policyError); return; }
     if (newPassword !== confirmNewPassword) {
       setErrorMessage('The two passwords do not match.');
@@ -231,7 +246,7 @@ export default function Login({ onLoginSuccess }) {
         )}
 
         {forgotMode && resetStage === 'code' ? (
-          <form onSubmit={handleResetSubmit}>
+          <form onSubmit={handleResetSubmit} autoComplete="off">
             <div style={{ textAlign: 'center', marginBottom: '20px' }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '40px', height: '40px', borderRadius: '50%', background: 'rgba(59, 130, 246, 0.1)', color: 'var(--accent-blue)', marginBottom: '10px' }}>
                 <KeyRound size={20} />
@@ -249,6 +264,7 @@ export default function Login({ onLoginSuccess }) {
                 id="reset-code"
                 type="text"
                 inputMode="numeric"
+                autoComplete="off"
                 maxLength="6"
                 className="form-control"
                 placeholder="123456"
@@ -262,9 +278,8 @@ export default function Login({ onLoginSuccess }) {
 
             <div className="form-group">
               <label htmlFor="reset-password">New password</label>
-              <input id="reset-password" type="password" className="form-control"
-                value={newPassword} autoComplete="new-password" disabled={loading}
-                onChange={(e) => setNewPassword(e.target.value)} />
+              <PasswordInput id="reset-password" className="form-control" disabled={loading}
+                onChange={setNewPassword} />
               {newPassword && (
                 <ul className="password-rules">
                   {PASSWORD_RULES.map(rule => {
@@ -281,9 +296,8 @@ export default function Login({ onLoginSuccess }) {
 
             <div className="form-group">
               <label htmlFor="reset-confirm">Confirm new password</label>
-              <input id="reset-confirm" type="password" className="form-control"
-                value={confirmNewPassword} autoComplete="new-password" disabled={loading}
-                onChange={(e) => setConfirmNewPassword(e.target.value)} />
+              <PasswordInput id="reset-confirm" className="form-control" disabled={loading}
+                onChange={setConfirmNewPassword} />
               {confirmNewPassword && newPassword !== confirmNewPassword && (
                 <small style={{ color: 'var(--danger-text)', fontSize: '0.75rem' }}>The two passwords do not match.</small>
               )}
@@ -372,6 +386,8 @@ export default function Login({ onLoginSuccess }) {
               </div>
             )}
 
+            <Captcha ref={recoveryCaptchaRef} id="recovery-captcha" disabled={loading} />
+
             <button type="submit" className="btn btn-teal" style={{ width: '100%', padding: '12px', marginBottom: '12px' }} disabled={loading}>
               {loading
                 ? 'Submitting...'
@@ -383,7 +399,7 @@ export default function Login({ onLoginSuccess }) {
             </button>
           </form>
         ) : !requiresOtp ? (
-          <form onSubmit={handleCredentialsSubmit}>
+          <form onSubmit={handleCredentialsSubmit} autoComplete="off">
             <div className="form-group">
               <label htmlFor="username">Username / Station Code</label>
               <div style={{ position: 'relative' }}>
@@ -404,19 +420,19 @@ export default function Login({ onLoginSuccess }) {
             <div className="form-group">
               <label htmlFor="password">Password</label>
               <div style={{ position: 'relative' }}>
-                <input
+                <PasswordInput
                   id="password"
-                  type="password"
+                  ref={passwordRef}
                   className="form-control"
                   placeholder="••••••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
                   disabled={loading}
                   style={{ paddingLeft: '40px' }}
                 />
                 <KeyRound size={16} style={{ position: 'absolute', left: '14px', top: '14px', color: 'var(--text-muted)' }} />
               </div>
             </div>
+
+            <Captcha ref={captchaRef} id="login-captcha" disabled={loading} />
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '25px', fontSize: '0.75rem' }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: 'var(--text-secondary)' }}>
@@ -464,6 +480,8 @@ export default function Login({ onLoginSuccess }) {
                 <input
                   id="otp"
                   type="text"
+                  autoComplete="off"
+                  inputMode="numeric"
                   maxLength="6"
                   className="form-control"
                   placeholder="123456"

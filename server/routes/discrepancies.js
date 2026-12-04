@@ -2,16 +2,26 @@
  * routes/discrepancies.js — Discrepancy CRUD endpoints
  * GET   /api/discrepancies                → list all (admin) or by user
  * POST  /api/discrepancies                → create new
- * PATCH /api/discrepancies/:reqNo/process → resolve or reject (admin)
- * PATCH /api/discrepancies/:reqNo/reraise → re-raise rejected/resolved
+ * POST  /api/discrepancies/:reqNo/process → resolve or reject (admin)
+ * POST  /api/discrepancies/:reqNo/reraise → re-raise rejected/resolved
  *
  * And, for trades that cross a regional boundary:
- * PATCH /api/discrepancies/:reqNo/consent         → seller's region agrees or refuses
- * PATCH /api/discrepancies/:reqNo/offline-consent → buyer records consent got elsewhere
+ * POST  /api/discrepancies/:reqNo/consent         → seller's region agrees or refuses
+ * POST  /api/discrepancies/:reqNo/offline-consent → buyer records consent got elsewhere
+ * POST  /api/discrepancies/:reqNo/resolve-unmanned-corrector → close for an unmanned corrector
+ *
+ * Only GET, HEAD and POST reach the API (see index.js), so every change is a
+ * POST to a path that names the action.
  */
 
 const express = require('express');
 const router = express.Router();
+
+// Ids in the path are numbers. Anything else is answered as "not found" here,
+// rather than reaching the database and coming back as a 500.
+router.param('reqNo', (req, res, next, value) => (
+  /^\d{1,9}$/.test(String(value)) ? next() : res.status(404).json({ error: 'That record does not exist.' })
+));
 const pool = require('../db');
 const { logEvent } = require('../utils/log');
 const { getSettings, getBoolean } = require('../utils/settings');
@@ -19,6 +29,7 @@ const { checkFilingWindow, categoriesFor, extractTypes } = require('../utils/fil
 const { originalFilename, isNetScheduleSummary } = require('../utils/filenames');
 const { requireAdmin, isAdmin, isSuperAdmin } = require('../middleware/auth');
 const { scopeToRegion, scopeToRegionOrTradeParty, canActOnRegion, crossRegionError } = require('../middleware/region');
+const { canAccessDiscrepancy } = require('../auth/fileAccess');
 const { toDateString, daysSince } = require('../utils/dates');
 const { parseTimeBlocks } = require('../utils/timeBlocks');
 const { clampPagination } = require('../utils/pagination');
@@ -51,34 +62,7 @@ function remarkEntry(by, role, kind, text) {
 const { upload, handleUploadErrors } = createUploader(uploadsDir);
 
 
-/**
- * True when the caller owns the discrepancy, or is the QCA holding the plant
- * it was raised against for the relevant date.
- */
-async function canAccessDiscrepancy(req, disc) {
-  // A record from another region is not theirs whatever else matches.
-  if (disc.region && req.auth.region && disc.region !== req.auth.region) return false;
-  const me = req.auth.username.toLowerCase();
-  if (disc.request_by.toLowerCase() === me) return true;
-
-  if (req.auth.qca_name && disc.wbes_acronym) {
-    const res = await pool.query(
-      `SELECT 1 FROM user_plant_assignments
-        WHERE LOWER(username) = LOWER($1)
-          AND wbes_acronym = $2
-          AND $3::date >= from_date
-          AND (to_date IS NULL OR $3::date <= to_date)
-        LIMIT 1`,
-      [req.auth.username, disc.wbes_acronym, disc.correction_for_date]
-    );
-    if (res.rows.length > 0) return true;
-  }
-
-  // A plant user can see requests raised against their own plant.
-  if (req.auth.wbes_acronym && disc.wbes_acronym === req.auth.wbes_acronym) return true;
-
-  return false;
-}
+// canAccessDiscrepancy lives in auth/fileAccess.js, shared with the download route.
 
 // Whole days between the correction date and today, computed in local time.
 const daysDiff = daysSince;
@@ -351,7 +335,16 @@ router.post('/', async (req, res) => {
     let energy_category = userRes.rows[0].energy_category || 'ISGS';
     const defaultAcronym = userRes.rows[0].wbes_acronym || '';
 
-    const targetAcronym = wbes_acronym || defaultAcronym;
+    // Only a QCA chooses the plant, and only among those assigned to it
+    // (checked below). Everyone else files for their own registered plant;
+    // naming a different one in the request is refused rather than honoured,
+    // or a plant could file in another plant's name.
+    if (userRole !== 'QCA' && wbes_acronym
+        && String(wbes_acronym).trim().toUpperCase() !== defaultAcronym.trim().toUpperCase()) {
+      await logEvent('error', `Filing BLOCKED: "${username}" tried to file for plant "${String(wbes_acronym).slice(0, 40)}", which is not their own (${defaultAcronym || 'none'}).`);
+      return res.status(403).json({ error: 'You can file only for your own plant.' });
+    }
+    const targetAcronym = userRole === 'QCA' ? (wbes_acronym || defaultAcronym) : defaultAcronym;
 
     // A blocked acronym is frozen for its current holder too, not merely closed
     // to new claimants — that is the whole point of blocking one already in use.
@@ -555,8 +548,8 @@ router.post('/', async (req, res) => {
   }
 });
 
-// PATCH /api/discrepancies/:reqNo/process — Resolve, Reject, or Return
-router.patch('/:reqNo/process', requireAdmin, async (req, res) => {
+// POST /api/discrepancies/:reqNo/process — Resolve, Reject, or Return
+router.post('/:reqNo/process', requireAdmin, async (req, res) => {
   const { reqNo } = req.params;
   const { status, comment, adminFiles, rejectionReason, flagged, flagNote } = req.body;
 
@@ -649,14 +642,14 @@ router.patch('/:reqNo/process', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/discrepancies/:reqNo/consent — the consenting region answers.
+// POST /api/discrepancies/:reqNo/consent — the consenting region answers.
 //
 // Consent is not approval of the correction. It says only "yes, this trade was
 // ours" — the correcting region (decided by the seller's category; see
 // utils/trade.js) still has to judge the discrepancy itself and apply the fix.
 // A refusal, on the other hand, ends the ticket: if the trade is disowned there
 // is nothing left to correct.
-router.patch('/:reqNo/consent', requireAdmin, async (req, res) => {
+router.post('/:reqNo/consent', requireAdmin, async (req, res) => {
   const { reqNo } = req.params;
   const { decision, remark } = req.body || {};
 
@@ -721,7 +714,7 @@ router.patch('/:reqNo/consent', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/discrepancies/:reqNo/offline-consent — bypass the consenting
+// POST /api/discrepancies/:reqNo/offline-consent — bypass the consenting
 // region's on-portal consent.
 //
 // When the consenting region is unavailable or has not approved on the portal,
@@ -736,7 +729,7 @@ router.patch('/:reqNo/consent', requireAdmin, async (req, res) => {
 // quietly consenting to its own trade. The attachment is optional — proof is
 // better evidence than a sentence, but a sentence is better than nothing and
 // requiring a PDF would make the honest path the hard one.
-router.patch('/:reqNo/offline-consent', requireAdmin, async (req, res) => {
+router.post('/:reqNo/offline-consent', requireAdmin, async (req, res) => {
   const { reqNo } = req.params;
   const { remark, files } = req.body || {};
 
@@ -794,7 +787,7 @@ router.patch('/:reqNo/offline-consent', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/discrepancies/:reqNo/resolve-unmanned-corrector — the consenting
+// POST /api/discrepancies/:reqNo/resolve-unmanned-corrector — the consenting
 // region closes a trade whose CORRECTING region has no administrator.
 //
 // The mirror of /offline-consent. The correcting region normally applies the
@@ -808,7 +801,7 @@ router.patch('/:reqNo/offline-consent', requireAdmin, async (req, res) => {
 // behalf must not run on stale data. The remark is mandatory and the action is
 // logged at warn level, exactly like the offline-consent bypass: one region is
 // closing a ticket the other owns.
-router.patch('/:reqNo/resolve-unmanned-corrector', requireAdmin, async (req, res) => {
+router.post('/:reqNo/resolve-unmanned-corrector', requireAdmin, async (req, res) => {
   const { reqNo } = req.params;
   const { remark, files } = req.body || {};
 
@@ -887,8 +880,8 @@ router.patch('/:reqNo/resolve-unmanned-corrector', requireAdmin, async (req, res
   }
 });
 
-// PATCH /api/discrepancies/:reqNo/reraise — Re-raise
-router.patch('/:reqNo/reraise', async (req, res) => {
+// POST /api/discrepancies/:reqNo/reraise — Re-raise
+router.post('/:reqNo/reraise', async (req, res) => {
   const { reqNo } = req.params;
   const { requestContent, discrepancyType, files } = req.body;
   const username = req.auth.username;
@@ -1158,7 +1151,7 @@ router.get('/:reqNo/export-excel', async (req, res) => {
     res.end();
   } catch (err) {
     console.error('[EXCEL EXPORT ERROR]', err);
-    res.status(500).json({ error: 'Failed to generate Excel report: ' + err.message });
+    res.status(500).json({ error: 'Failed to generate the Excel report.' });
   }
 });
 

@@ -17,10 +17,17 @@
  *   node loadtest/lb-soak.mjs --profile smoke        # short local run
  *   node loadtest/lb-soak.mjs --tiers 1,5,15,25,35 --step 45 --hold 180
  *
+ * Run it against servers started with CAPTCHA=off and SINGLE_SESSION=false.
+ * A script cannot read the CAPTCHA, and every virtual user signs in as the same
+ * account, so with one-session-per-user each sign-in would end the others'.
+ * Both are for a staging server only; ./nrldc.sh harden flags them.
+ *
  * Read the warning in lb-soak.js about rate limits before pointing it at
  * production: every virtual user shares one account, so the per-user read limit
  * will engage on a long run at 35 concurrent.
  */
+
+import { createPublicKey, publicEncrypt, constants } from 'node:crypto';
 
 const args = Object.fromEntries(
   process.argv.slice(2).join(' ').split('--').filter(Boolean)
@@ -31,6 +38,21 @@ const BASE = args.url || 'http://localhost:8102';
 const USER = args.user || 'admin@nrldc';
 const PASS = args.pass || 'Password@123';
 const SMOKE = args.profile === 'smoke';
+
+/**
+ * The server refuses a password sent as typed (see server/auth/sealing.js), so
+ * each sign-in seals it against a fresh challenge, as the browser does.
+ */
+async function sealedPassword() {
+  const res = await fetch(`${BASE}/api/auth/challenge`);
+  const challenge = await res.json();
+  const key = createPublicKey({ key: Buffer.from(challenge.publicKey, 'base64'), format: 'der', type: 'spki' });
+  const cipher = publicEncrypt(
+    { key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    Buffer.from(JSON.stringify({ p: PASS, n: challenge.nonce }))
+  );
+  return `sealed:v1:${cipher.toString('base64')}`;
+}
 
 const TIERS = (args.tiers ? String(args.tiers).split(',').map(Number) : (SMOKE ? [2, 5] : [1, 5, 15, 25, 35]));
 const STEP_SECONDS = Number(args.step || (SMOKE ? 6 : 45));
@@ -81,7 +103,7 @@ async function request(url, opts = {}, timeoutMs = 15000) {
     try { body = await res.json(); } catch { /* not all responses are JSON */ }
     const kind = classify(null, res.status);
     if (kind) bump(errors, kind);
-    return { ok: res.ok, status: res.status, ms, node, body, kind };
+    return { ok: res.ok, status: res.status, ms, node, body, kind, setCookie: res.headers.getSetCookie() };
   } catch (err) {
     const ms = performance.now() - started;
     const kind = classify(err);
@@ -99,20 +121,25 @@ async function virtualUser(deadline, samples) {
   while (performance.now() < deadline) {
     const login = await request(`${BASE}/api/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: USER, password: PASS }),
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify({ username: USER, password: await sealedPassword() }),
     });
     samples.push({ step: 'login', ms: login.ms, ok: login.ok });
     if (login.node) { if (lastNode && lastNode !== login.node) sessionMoves++; lastNode = login.node; }
 
-    const token = login.body?.token;
-    if (!token) {
+    // The session comes back as an HttpOnly cookie, never in the body.
+    const cookie = (login.setCookie || []).map(c => c.split(';')[0]).find(c => c.startsWith('nrldc_session='));
+    if (login.body?.user?.must_change_password) {
+      return { fatal: 'account is on the default (or an admin-set) password, so every request is refused ' +
+                      'until it is changed — sign in once in the browser, choose a password, and pass it with --pass' };
+    }
+    if (!cookie) {
       if (login.body?.requiresOTP) return { fatal: 'account requires an OTP — use one with bypass_2fa' };
       await new Promise(r => setTimeout(r, 500));
       continue;
     }
 
-    const auth = { headers: { Authorization: `Bearer ${token}` } };
+    const auth = { headers: { Cookie: cookie, 'X-Requested-With': 'XMLHttpRequest' } };
     for (const [step, path] of [
       ['config', '/api/config'],
       ['list', '/api/discrepancies?limit=50&page=1'],

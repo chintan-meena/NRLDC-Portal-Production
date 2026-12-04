@@ -112,6 +112,40 @@ function uploadFileFilter(req, file, cb) {
  * Build a configured multer instance plus an error wrapper for a destination
  * directory. Both upload routes use this so the rules cannot drift apart.
  */
+/**
+ * Does the file's content match its extension?
+ *
+ * The extension and the browser's MIME type are both whatever the uploader
+ * says they are, so a renamed executable or HTML page would otherwise be
+ * stored and handed to an administrator as a "PDF". Each accepted type has a
+ * recognisable start: PDF files open with %PDF, .xlsx/.xlsm are ZIP archives,
+ * .xls is an OLE compound document, and a CSV is text with no NUL bytes.
+ */
+const ZIP = [0x50, 0x4b, 0x03, 0x04];
+const OLE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const PDF = [0x25, 0x50, 0x44, 0x46];          // %PDF
+
+const startsWith = (buf, bytes) => bytes.every((b, i) => buf[i] === b);
+
+async function contentMatchesExtension(filePath, originalname) {
+  const handle = await fs.promises.open(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(4096);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    const head = buf.subarray(0, bytesRead);
+    switch (extensionOf(originalname)) {
+      case '.pdf':  return startsWith(head, PDF);
+      case '.xlsx':
+      case '.xlsm': return startsWith(head, ZIP);
+      case '.xls':  return startsWith(head, OLE);
+      case '.csv':  return !head.includes(0) && !startsWith(head, ZIP) && !startsWith(head, PDF);
+      default:      return false;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 function createUploader(destinationDir) {
   const storage = multer.diskStorage({
     destination: (req, file, cb) => cb(null, destinationDir),
@@ -120,7 +154,8 @@ function createUploader(destinationDir) {
       // uploader guess another's stored filename. Kept all-digits so the stored
       // name still matches the <timestamp>-<digits>- prefix that
       // utils/filenames.js strips (and the Net Schedule name check relies on).
-      const uniqueSuffix = Date.now() + '-' + crypto.randomInt(1e9);
+      // 64 random bits, so a stored name cannot be guessed.
+      const uniqueSuffix = Date.now() + '-' + crypto.randomBytes(8).readBigUInt64BE().toString();
       // Keep the characters the WBES Net Schedule naming convention is built on
       // — '@', '(' and ')' — so a file uploaded as
       //   NetSchdReportSummary@ACR@rev(137)@date.xlsx
@@ -163,8 +198,24 @@ function createUploader(destinationDir) {
    */
   function handleUploadErrors(handler) {
     return (req, res, next) => {
-      handler(req, res, (err) => {
-        if (!err) return next();
+      handler(req, res, async (err) => {
+        if (!err) {
+          const files = req.files || (req.file ? [req.file] : []);
+          try {
+            for (const file of files) {
+              if (!(await contentMatchesExtension(file.path, file.originalname))) {
+                discardPartialUploads(req);
+                return res.status(400).json({
+                  error: `"${file.originalname}" does not look like the file type its name says. Allowed types: ${ALLOWED_DESCRIPTION}.`,
+                });
+              }
+            }
+          } catch (checkErr) {
+            discardPartialUploads(req);
+            return next(checkErr);
+          }
+          return next();
+        }
 
         discardPartialUploads(req);
 

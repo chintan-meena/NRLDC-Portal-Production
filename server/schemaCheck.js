@@ -31,6 +31,13 @@ const REQUIRED_TABLES = [
   'mail_quota',           // added with the daily mail allowance guard
   'new_acronym_requests', // added with new-plant / new-id requests
   'password_reset_abuse', // added with the password-recovery abuse throttle
+  'auth_keys',            // added when passwords began travelling sealed
+  'auth_challenges',
+  'rate_limit_hits',      // added when the sign-in limiter moved off process memory
+  'login_throttle',       // added with the per-username sign-in hold
+  'sessions',             // added when sessions moved to a server-side record
+  'password_history',
+  'captchas',
 ];
 
 // Columns added after the table itself existed.
@@ -45,6 +52,8 @@ const REQUIRED_COLUMNS = [
   ['discrepancies', 'gna_tgna_number'],   // added with GNA/T-GNA on trade filings
   ['discrepancies', 'remark_history'],    // added with the append-only remark thread
   ['outages', 'files'],                   // added with optional outage attachments
+  ['users', 'must_change_password'],      // added with the forced first-login change
+  ['captchas', 'pow_hash'],               // added with the CAPTCHA proof of work
 ];
 
 /**

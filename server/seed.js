@@ -8,7 +8,12 @@
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
-const { DEFAULT_PASSWORD } = require('./utils/password');
+const { generateCompliantPassword } = require('./utils/password');
+
+// One password for every seeded account, made fresh for each run (or taken
+// from SEED_PASSWORD) and printed at the end. There is no fixed default: the
+// old one was public and is now refused at sign-in.
+const SEED_PASSWORD = process.env.SEED_PASSWORD || generateCompliantPassword(14);
 const fs = require('fs');
 const path = require('path');
 
@@ -21,7 +26,7 @@ const initialUsers = [
     name: 'NRLDC Admin',
     role: 'ADMIN',
     email: 'admin@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'ISGS',
     preferred_landing: 'both',
     bypass_2fa: true,
@@ -33,7 +38,7 @@ const initialUsers = [
     name: 'NRLDC User',
     role: 'USER',
     email: 'user@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'ISGS',
     preferred_landing: null,
     bypass_2fa: true,
@@ -45,7 +50,7 @@ const initialUsers = [
     name: 'QCA User 1',
     role: 'QCA',
     email: 'qca1@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'RE',
     preferred_landing: null,
     bypass_2fa: true,
@@ -57,7 +62,7 @@ const initialUsers = [
     name: 'QCA User 2',
     role: 'QCA',
     email: 'qca2@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'RE',
     preferred_landing: null,
     bypass_2fa: true,
@@ -69,7 +74,7 @@ const initialUsers = [
     name: 'QCA Beta User',
     role: 'QCA',
     email: 'qca_beta@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'RE',
     preferred_landing: null,
     bypass_2fa: true,
@@ -82,7 +87,7 @@ const initialUsers = [
     name: 'Plant A Solar',
     role: 'USER',
     email: 'plant_a@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'RE',
     preferred_landing: null,
     bypass_2fa: true,
@@ -93,7 +98,7 @@ const initialUsers = [
     name: 'Plant B Wind',
     role: 'USER',
     email: 'plant_b@nrldc.in',
-    password: DEFAULT_PASSWORD,
+    password: SEED_PASSWORD,
     energy_category: 'RE',
     preferred_landing: null,
     bypass_2fa: true,
@@ -217,6 +222,8 @@ async function main() {
     await seedAssignments();
     await seedLogs();
     console.log('[SEED] ✅ Database seeding complete!');
+    console.log(`[SEED] Every seeded account signs in with:  ${SEED_PASSWORD}`);
+    console.log('[SEED] Shown once. Set SEED_PASSWORD in the environment to choose it instead.');
   } catch (err) {
     console.error('[SEED] ❌ Error during seeding:', err.message);
     process.exit(1);

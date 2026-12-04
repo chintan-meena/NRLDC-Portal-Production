@@ -2,73 +2,80 @@
  * middleware/auth.js — Request authentication and authorisation.
  *
  * Every /api route except the public auth endpoints and the health check
- * requires a valid bearer token. Routes read the caller's identity from
- * `req.auth` — never from a client-supplied `username` field.
+ * requires a signed-in session. The session token travels only in the
+ * HttpOnly nrldc_session cookie (utils/cookies.js), never in page-readable
+ * storage, and names a row in the sessions table (auth/sessions.js) that must
+ * still be open. Routes read the caller's identity from `req.auth` — never
+ * from a client-supplied `username` field.
  */
 
 const pool = require('../db');
 const { verifyToken } = require('../auth/tokens');
+const { checkSession } = require('../auth/sessions');
+const { readSessionCookie, clearSessionCookie } = require('../utils/cookies');
 
-function extractToken(req) {
-  const header = req.get('authorization') || '';
-  if (header.toLowerCase().startsWith('bearer ')) {
-    return header.slice(7).trim();
-  }
-  return null;
+/**
+ * While an account still has a password someone else chose, these are all it
+ * may do: find out who it is, choose its own password, and sign out.
+ */
+function allowedWhilePasswordChangeDue(req, username) {
+  const path = req.originalUrl.split('?')[0].toLowerCase();
+  return path === '/api/auth/session'
+    || path === '/api/auth/logout'
+    || path === `/api/users/${encodeURIComponent(username).toLowerCase()}/profile`
+    || path === `/api/users/${username.toLowerCase()}/profile`;
 }
 
-/** Rejects the request unless it carries a valid, unexpired token. */
+/** Rejects the request unless it belongs to an open, unexpired session. */
 async function requireAuth(req, res, next) {
-  const token = extractToken(req);
+  const token = readSessionCookie(req);
   const claims = token ? verifyToken(token) : null;
-
   if (!claims) {
-    return res.status(401).json({ error: 'Authentication required. Please log in again.' });
+    return res.status(401).json({ error: 'Please sign in to continue.' });
   }
 
   try {
-    // A token that was explicitly logged out is refused for the rest of its
-    // natural life. Tokens issued before revocation existed have no jti; those
-    // are treated as current so upgrading does not sign everyone out.
-    if (claims.jti) {
-      const revoked = await pool.query(
-        'SELECT 1 FROM revoked_tokens WHERE jti = $1 LIMIT 1',
-        [claims.jti]
-      );
-      if (revoked.rows.length > 0) {
-        return res.status(401).json({ error: 'This session has been signed out. Please log in again.' });
-      }
+    const session = await checkSession(claims, { background: req.get('x-activity') === 'background' });
+    if (!session.ok) {
+      clearSessionCookie(res);
+      return res.status(401).json({ error: session.error });
     }
 
     // Re-read the account so a locked, deleted or demoted user cannot keep
-    // using a token that was issued before the change.
+    // using a session that was opened before the change.
     const result = await pool.query(
-      'SELECT username, role, region, locked, energy_category, wbes_acronym, qca_name FROM users WHERE username = $1',
+      `SELECT username, role, region, locked, energy_category, wbes_acronym, qca_name, must_change_password
+         FROM users WHERE username = $1`,
       [claims.username]
     );
     if (result.rows.length === 0) {
-      return res.status(401).json({ error: 'Account no longer exists. Please log in again.' });
+      clearSessionCookie(res);
+      return res.status(401).json({ error: 'Please sign in to continue.' });
     }
     const user = result.rows[0];
     if (user.locked) {
-      return res.status(403).json({ error: 'Your account is locked. Please contact the Admin.' });
+      clearSessionCookie(res);
+      return res.status(401).json({ error: 'Your account is locked. Please contact the Admin.' });
     }
-
+    if (user.must_change_password && !allowedWhilePasswordChangeDue(req, user.username)) {
+      return res.status(403).json({
+        error: 'You must choose a new password before continuing.',
+        mustChangePassword: true,
+      });
+    }
     req.auth = user;
-    req.token = claims;      // carries jti and exp, used by the logout route
+    req.token = claims;      // carries the session id (jti), used by logout
     next();
   } catch (err) {
     console.error('[AUTH MIDDLEWARE]', err);
-
     // 42P01 is "relation does not exist" — the schema is behind the code, and
     // the fix is a migration rather than anything the user can do.
     if (err.code === '42P01') {
       console.error('[AUTH MIDDLEWARE] The database schema is out of date. Run: ./nrldc.sh migrate');
       return res.status(503).json({
-        error: 'The server database needs updating. Please tell your administrator to run "./nrldc.sh migrate".',
+        error: 'The portal is being updated. Please try again shortly.',
       });
     }
-
     res.status(500).json({ error: 'Authentication check failed.' });
   }
 }

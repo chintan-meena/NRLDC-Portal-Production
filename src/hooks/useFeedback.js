@@ -36,11 +36,13 @@ export function useFeedback() {
     });
   }, []);
 
-  const acceptConfirm = useCallback(async () => {
+  // `value` is what the dialog collected — the password, when the request
+  // asked for one with passwordFor.
+  const acceptConfirm = useCallback(async (value) => {
     if (!request?.action) { setRequest(null); return; }
     setBusy(true);
     try {
-      await request.action();
+      await request.action(value);
       setRequest(null);
     } catch (err) {
       setRequest(null);
@@ -58,6 +60,7 @@ export function useFeedback() {
     details: request?.details,
     confirmLabel: request?.confirmLabel,
     tone: request?.tone,
+    passwordFor: request?.passwordFor || null,
     busy,
     onConfirm: acceptConfirm,
     onCancel: cancelConfirm,

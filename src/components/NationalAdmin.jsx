@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { getRegions, createRegion, updateRegion, getRegionUsers, toggleUserLock, addRegionAdmin, promoteRegionAdmin, removeRegionAdmin } from '../services/db';
-import { DEFAULT_PASSWORD } from '../utils/password';
+import { validatePassword } from '../utils/password';
+import PasswordInput from './PasswordInput';
 import { Banner, EmptyState, SkeletonRows } from './Feedback';
 import { useFeedback } from '../hooks/useFeedback';
 import ConfirmDialog from './ConfirmDialog';
@@ -32,6 +33,9 @@ export default function NationalAdmin({ currentUser }) {
   const [adminUsername, setAdminUsername] = useState('admin');
   const [adminName, setAdminName] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
+  // The administrator's first password, typed here; there is no default.
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminPasswordKey, setAdminPasswordKey] = useState(0);
   const [formError, setFormError] = useState('');
   const [creating, setCreating] = useState(false);
 
@@ -42,7 +46,7 @@ export default function NationalAdmin({ currentUser }) {
 
   // The region being given an administrator, and the form for it.
   const [adminFor, setAdminFor] = useState(null);
-  const [newAdmin, setNewAdmin] = useState({ username: 'admin', name: '', email: '' });
+  const [newAdmin, setNewAdmin] = useState({ username: 'admin', name: '', email: '', password: '' });
   const [adminError, setAdminError] = useState('');
   const [addingAdmin, setAddingAdmin] = useState(false);
 
@@ -82,6 +86,12 @@ export default function NationalAdmin({ currentUser }) {
       setFormError('A region needs an administrator: give a name and an email address.');
       return;
     }
+    if (!adminPassword) {
+      setFormError('Type a first password for the administrator. Give it to them yourself; they choose their own at first sign-in.');
+      return;
+    }
+    const pwError = validatePassword(adminPassword, previewUsername);
+    if (pwError) { setFormError(pwError); return; }
     setCreating(true);
     try {
       const res = await createRegion({
@@ -90,12 +100,13 @@ export default function NationalAdmin({ currentUser }) {
         adminUsername: adminUsername.trim(),
         adminName: adminName.trim(),
         adminEmail: adminEmail.trim(),
+        adminPassword,
       });
       setShowCreate(false);
       setAcronym(''); setName(''); setAdminUsername('admin'); setAdminName(''); setAdminEmail('');
+      setAdminPassword(''); setAdminPasswordKey(k => k + 1);
       await load();
-      notify('success', res.message + (res.usedDefaultPassword
-        ? ` They sign in with the default password "${DEFAULT_PASSWORD}" and should change it.` : ''));
+      notify('success', `${res.message} Give them the password you typed; they will choose their own at first sign-in.`);
     } catch (err) {
       setFormError(err.message || 'Could not create the region.');
     } finally {
@@ -155,7 +166,7 @@ export default function NationalAdmin({ currentUser }) {
   const openAdminForm = async (acronym) => {
     setAdminError('');
     if (adminFor === acronym) { setAdminFor(null); return; }
-    setNewAdmin({ username: 'admin', name: '', email: '' });
+    setNewAdmin({ username: 'admin', name: '', email: '', password: '' });
     setPromoteChoice('');
     setPromotable([]);
     setAdminFor(acronym);
@@ -210,17 +221,24 @@ export default function NationalAdmin({ currentUser }) {
       setAdminError('An administrator needs a name and an email address.');
       return;
     }
+    const adminUser = `${(newAdmin.username || 'admin').trim().split('@')[0].toLowerCase() || 'admin'}@${acronym.toLowerCase()}`;
+    if (!newAdmin.password) {
+      setAdminError('Type a first password for the administrator.');
+      return;
+    }
+    const pwError = validatePassword(newAdmin.password, adminUser);
+    if (pwError) { setAdminError(pwError); return; }
     setAddingAdmin(true);
     try {
       const res = await addRegionAdmin(acronym, {
         adminUsername: newAdmin.username.trim(),
         adminName: newAdmin.name.trim(),
         adminEmail: newAdmin.email.trim(),
+        adminPassword: newAdmin.password,
       });
       setAdminFor(null);
       await load();
-      notify('success', res.message + (res.usedDefaultPassword
-        ? ` They sign in with the default password "${DEFAULT_PASSWORD}" and should change it.` : ''));
+      notify('success', `${res.message} Give them the password you typed; they will choose their own at first sign-in.`);
     } catch (err) {
       setAdminError(err.message || 'Could not create the administrator.');
     } finally {
@@ -378,9 +396,14 @@ export default function NationalAdmin({ currentUser }) {
                 <label htmlFor="na-admin-email">Administrator email</label>
                 <input id="na-admin-email" type="email" className="form-control" value={adminEmail}
                   placeholder="name@example.com" onChange={(e) => setAdminEmail(e.target.value)} />
+              </div>
+              <div className="form-group">
+                <label htmlFor="na-admin-password">First password</label>
+                <PasswordInput key={adminPasswordKey} id="na-admin-password" className="form-control"
+                  placeholder="Type a temporary password" onChange={setAdminPassword} />
                 <span className="settings-field-hint">
-                  They start on the default password <strong className="mono">{DEFAULT_PASSWORD}</strong> and
-                  are asked for an OTP at first sign-in.
+                  Give it to them yourself. At first sign-in they are asked for an OTP and must
+                  choose their own password.
                 </span>
               </div>
             </div>
@@ -554,10 +577,14 @@ export default function NationalAdmin({ currentUser }) {
                               <input id={`na-ae-${r.acronym}`} type="email" className="form-control"
                                 value={newAdmin.email} placeholder="name@example.com"
                                 onChange={(e) => setNewAdmin(a => ({ ...a, email: e.target.value }))} />
+                            </div>
+                            <div className="form-group">
+                              <label htmlFor={`na-ap-${r.acronym}`}>First password</label>
+                              <PasswordInput key={`${r.acronym}-${adminFor}`} id={`na-ap-${r.acronym}`}
+                                className="form-control" placeholder="Type a temporary password"
+                                onChange={(v) => setNewAdmin(a => ({ ...a, password: v }))} />
                               <span className="settings-field-hint">
-                                They start on the default password{' '}
-                                <strong className="mono">{DEFAULT_PASSWORD}</strong> and are asked
-                                for an OTP at first sign-in.
+                                Give it to them yourself. They must choose their own at first sign-in.
                               </span>
                             </div>
                           </div>

@@ -19,7 +19,11 @@ require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const bcrypt = require('bcryptjs');
 const readline = require('readline');
 const pool = require('./db');
-const { DEFAULT_PASSWORD } = require('./utils/password');
+const { generateCompliantPassword } = require('./utils/password');
+
+// The national admin's first password: made fresh for this run, printed once,
+// and replaced at first sign-in. There is no shared default to fall back on.
+const FIRST_PASSWORD = generateCompliantPassword(16);
 const fs = require('fs');
 const path = require('path');
 
@@ -85,14 +89,15 @@ async function wipeAndRebuild() {
 }
 
 async function createNationalAdmin() {
-  const hash = await bcrypt.hash(DEFAULT_PASSWORD, HASH_ROUNDS);
+  const hash = await bcrypt.hash(FIRST_PASSWORD, HASH_ROUNDS);
   await pool.query(
     `INSERT INTO users (username, name, role, region, email, password_hash, energy_category,
-                        locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym)
-     VALUES ($1, $2, 'SUPERADMIN', NULL, $3, $4, NULL, FALSE, 0, TRUE, FALSE, $5)`,
+                        locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym,
+                        must_change_password)
+     VALUES ($1, $2, 'SUPERADMIN', NULL, $3, $4, NULL, FALSE, 0, TRUE, FALSE, $5, TRUE)`,
     [NATIONAL_ADMIN.username, NATIONAL_ADMIN.name, NATIONAL_ADMIN.email, hash, NATIONAL_ADMIN.wbes_acronym]
   );
-  console.log(`[FRESH] ${NATIONAL_ADMIN.username} created (password: ${DEFAULT_PASSWORD}, OTP bypassed).`);
+  console.log(`[FRESH] ${NATIONAL_ADMIN.username} created (OTP bypassed).`);
 }
 
 async function logInit() {
@@ -116,7 +121,8 @@ async function main() {
     await logInit();
     console.log('[FRESH] ✅ Fresh start complete!');
     console.log('');
-    console.log(`   Sign in as ${NATIONAL_ADMIN.username} / ${DEFAULT_PASSWORD}`);
+    console.log(`   Sign in as ${NATIONAL_ADMIN.username} with:  ${FIRST_PASSWORD}`);
+    console.log('   Shown once. You will be asked to choose your own password at first sign-in.');
     console.log('   Then add each region\'s administrator from the National Admin page.');
     console.log('');
   } catch (err) {

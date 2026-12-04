@@ -26,10 +26,15 @@ const { currentRegion } = require('./requestContext');
  *                          than the request context
  */
 async function logEvent(type, message, region = undefined) {
+  // Messages quote what callers typed (usernames, remarks). Line breaks and
+  // other control characters are flattened so nobody can forge a second log
+  // line, and the length is capped (log injection).
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point
+  const clean = String(message).replace(/[\u0000-\u001f\u007f]+/g, ' ').slice(0, 2000);
   try {
     await pool.query(
       'INSERT INTO system_logs (type, message, region) VALUES ($1, $2, $3)',
-      [type, message, region === undefined ? currentRegion() : region]
+      [type, clean, region === undefined ? currentRegion() : region]
     );
   } catch (err) {
     console.error('[LOG]', err.message);

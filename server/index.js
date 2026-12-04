@@ -15,6 +15,7 @@ const pool = require('./db');
 const { requireAuth, requireAdmin, requireSuperAdmin } = require('./middleware/auth');
 const { checkSchema, reportSchemaProblem } = require('./schemaCheck');
 const { originalFilename } = require('./utils/filenames');
+const { canDownloadUpload } = require('./auth/fileAccess');
 const { sweepOrphanUploads } = require('./utils/uploadSweep');
 
 const authRoutes          = require('./routes/auth');
@@ -65,10 +66,16 @@ const BEHIND_TLS = process.env.BEHIND_TLS === 'true';
 app.use(helmet({
   // The built frontend is plain static assets served from this origin; the
   // default CSP would block its own stylesheet and Google Fonts.
+  //
+  // No 'unsafe-inline' anywhere (VAPT finding 9). The build emits no inline
+  // scripts or <style> blocks, and React applies `style` props through the
+  // CSSOM, which CSP does not govern. The same policy is also written into the
+  // built index.html (see vite.config.js), because in production the page
+  // itself may be served by the reverse proxy rather than by this process.
   contentSecurityPolicy: IS_PRODUCTION ? {
     directives: {
       defaultSrc: ["'self'"],
-      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      styleSrc: ["'self'", 'https://fonts.googleapis.com'],
       fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
       imgSrc: ["'self'", 'data:'],
       scriptSrc: ["'self'"],
@@ -81,14 +88,83 @@ app.use(helmet({
     },
   } : false,
   hsts: IS_PRODUCTION && BEHIND_TLS,
+  // helmet sends "X-XSS-Protection: 0". Current browsers ignore the header
+  // either way, but the security audit (VAPT finding 4) asks for the filter on.
+  xXssFilter: false,
+  // Agrees with frame-ancestors 'none' for browsers that only read this one.
+  frameguard: { action: 'deny' },
 }));
+
+app.use((req, res, next) => {
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  // Nothing the portal does needs these; saying so stops an injected script
+  // from asking for them (VAPT finding 7).
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  next();
+});
+
+// ─── HTTP methods ───────────────────────────────────────────────────────────
+// GET, HEAD and POST only (VAPT finding 5). Every change the API makes —
+// edits and deletions included — is a POST to a path that names the action
+// (…/update, …/delete, …/process), so nothing needs PATCH, PUT or DELETE.
+// Everything else is refused here with a plain JSON 405 rather than reaching a
+// route or Express's automatic OPTIONS reply, which advertised what each path
+// accepts. OPTIONS stays allowed only when a cross-origin frontend is
+// configured, because CORS preflights need it; in production nothing is
+// cross-origin.
+const ALLOWED_METHODS = ['GET', 'HEAD', 'POST'];
+if (allowedOrigins.length > 0) ALLOWED_METHODS.push('OPTIONS');
+
+app.use((req, res, next) => {
+  if (ALLOWED_METHODS.includes(req.method)) return next();
+  res.setHeader('Allow', ALLOWED_METHODS.join(', '));
+  return res.status(405).json({ error: 'Method not allowed.' });
+});
 
 app.use(cors({
   origin: allowedOrigins.length > 0 ? allowedOrigins : false,
-  credentials: false,
+  methods: ['GET', 'HEAD', 'POST'],
+  credentials: allowedOrigins.length > 0,
 }));
 
+// ─── Cross-site request forgery ─────────────────────────────────────────────
+// The session is a cookie, so a page on another site could try to make the
+// browser POST to the API with it. SameSite=Strict already stops the cookie
+// travelling with such a request; this is the second lock. Every POST from the
+// app carries X-Requested-With, which a cross-site form cannot set and a
+// cross-site script cannot set without a CORS preflight this server refuses.
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'POST' || req.get('x-requested-with') === 'XMLHttpRequest') return next();
+  return res.status(403).json({ error: 'This request was refused. Please reload the page and try again.' });
+});
+
 app.use(express.json({ limit: '1mb' }));
+
+// Query parameters are single values. A repeated or bracketed one
+// (?status=a&status=b, ?status[]=a, ?status[x]=a) arrives as an array or
+// object, which routes do not expect and which ended in a 500. Keep the last
+// plain value of an array and drop anything nested.
+app.use('/api', (req, res, next) => {
+  for (const [key, value] of Object.entries(req.query || {})) {
+    if (Array.isArray(value)) {
+      const last = value[value.length - 1];
+      if (typeof last === 'string') req.query[key] = last;
+      else delete req.query[key];
+    } else if (value !== null && typeof value === 'object') {
+      delete req.query[key];
+    }
+  }
+  // Dates go into SQL as dates and paging into LIMIT/OFFSET; a malformed one
+  // is answered here, not discovered by the database as a 500.
+  for (const [key, value] of Object.entries(req.query)) {
+    if (value === '') continue;
+    if (/date$/i.test(key) && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD form.' });
+    }
+    if ((key === 'page' || key === 'limit') && !/^\d{1,6}$/.test(value)) delete req.query[key];
+  }
+  next();
+});
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // A body that is not valid JSON is the caller's mistake, not ours. Without
@@ -108,18 +184,33 @@ app.use((err, req, res, next) => {
 // ─── Which backend served this? ─────────────────────────────────────────────
 // Behind a load balancer, a response is anonymous: nothing in it says which
 // node produced it, so an uneven distribution, a single sick node, or a
-// session that breaks when the client is moved are all invisible. Every
-// response carries the node's identity, so any request — not just a health
-// check — can be attributed during a load test or an incident.
+// session that breaks when the client is moved are all invisible. Setting
+// EXPOSE_NODE_ID=true stamps every response with the node's hostname and pid,
+// so any request can be attributed during a load test or an incident.
 //
-// It is a hostname and pid, deliberately not a public address: it identifies
-// the node to whoever already has access to the logs, and tells an outsider
-// nothing about the topology.
+// It is off by default: the security audit (VAPT finding 8) read the server's
+// hostname out of this header, and a hostname is exactly the kind of detail
+// that helps an outsider aim. Requests from this machine itself still get the
+// full identity from /api/health.
 const os = require('os');
 const NODE_ID = `${os.hostname()}/${process.pid}`;
+const EXPOSE_NODE_ID = process.env.EXPOSE_NODE_ID === 'true';
 
-app.use((req, res, next) => {
-  res.setHeader('X-Served-By', NODE_ID);
+if (EXPOSE_NODE_ID) {
+  app.use((req, res, next) => {
+    res.setHeader('X-Served-By', NODE_ID);
+    next();
+  });
+}
+
+/** Is the caller on this machine? req.ip already accounts for TRUST_PROXY_HOPS. */
+function isLocalCaller(req) {
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.ip);
+}
+
+// API responses are per-user data; no browser or proxy should keep a copy.
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
   next();
 });
 
@@ -127,6 +218,16 @@ app.use((req, res, next) => {
 // also the load test's probe, so it reports enough to tell the nodes apart
 // and to show what the proxy in front is passing through.
 app.get('/api/health', async (req, res) => {
+  // Outsiders learn whether it is up, and nothing about what it runs on.
+  if (!EXPOSE_NODE_ID && !isLocalCaller(req)) {
+    try {
+      await pool.query('SELECT 1');
+      return res.json({ status: 'ok' });
+    } catch {
+      return res.status(503).json({ status: 'error' });
+    }
+  }
+
   const identity = {
     node: NODE_ID,
     host: os.hostname(),
@@ -153,8 +254,8 @@ app.get('/api/health', async (req, res) => {
       ...identity,
       timestamp: new Date().toISOString(),
     });
-  } catch (err) {
-    res.status(503).json({ status: 'error', db: 'disconnected', error: err.message, ...identity });
+  } catch {
+    res.status(503).json({ status: 'error', db: 'disconnected', error: 'database unreachable', ...identity });
   }
 });
 
@@ -165,12 +266,15 @@ app.use('/api', apiLimiter);
 
 // ─── Secure file downloads ───────────────────────────────────────────────────
 // Filenames are reduced to their basename and the resolved path is verified to
-// stay inside the upload directory, so "../" traversal cannot escape it.
+// stay inside the upload directory, so "../" traversal cannot escape it. The
+// caller must also be able to see a record that lists the file
+// (auth/fileAccess.js); otherwise the answer is the same 404 a missing file
+// gets, so a guessed name confirms nothing.
 const fs = require('fs');
 const uploadDir = path.join(__dirname, 'upload');
 
-function sendUpload(req, res) {
-  const safeName = path.basename(decodeURIComponent(req.params.filename || ''));
+async function sendUpload(req, res, next) {
+  const safeName = path.basename(String(req.params.filename || ''));
   if (!safeName || safeName === '.' || safeName === '..') {
     return res.status(400).json({ error: 'Invalid filename.' });
   }
@@ -179,8 +283,12 @@ function sendUpload(req, res) {
   if (filePath !== path.join(uploadDir, safeName) || !filePath.startsWith(uploadDir + path.sep)) {
     return res.status(400).json({ error: 'Invalid filename.' });
   }
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'File not found.' });
+  try {
+    if (!fs.existsSync(filePath) || !(await canDownloadUpload(req, safeName))) {
+      return res.status(404).json({ error: 'File not found.' });
+    }
+  } catch (err) {
+    return next(err);
   }
 
   // Hand back the name the uploader chose, not the stored unique one.
@@ -191,7 +299,7 @@ app.get('/api/upload/:filename', requireAuth, sendUpload);
 app.get('/api/uploads/:filename', requireAuth, sendUpload);
 
 // Routes
-// Only /api/auth/logout needs an identity; the rest (login, verify-otp,
+// Only /api/auth/logout and /session need an identity; the rest (login, verify-otp,
 // forgot-password) must stay reachable to signed-out users.
 // Carries the caller's region for the rest of the request, so log entries can
 // be attributed without every writer being handed it. Annotation only —
@@ -199,6 +307,7 @@ app.get('/api/uploads/:filename', requireAuth, sendUpload);
 app.use('/api', requestContext);
 
 app.use('/api/auth/logout',   requireAuth);
+app.use('/api/auth/session',  requireAuth);
 app.use('/api/auth',          authRoutes);                       // public (rate-limited)
 app.use('/api/users',         requireAuth, usersRoutes);
 app.use('/api/discrepancies', requireAuth, discrepanciesRoutes);

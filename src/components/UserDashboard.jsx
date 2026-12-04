@@ -11,6 +11,7 @@ import { categoryLabel } from '../utils/categories';
 import { CategoryIcon, DiscrepancyTypeIcon } from '../utils/typeIcons';
 import { GRID_REGIONS, GNA_TYPES, isTradeCapableCategory, consentBadge } from '../utils/trade';
 import AcronymPicker from './AcronymPicker';
+import PasswordInput from './PasswordInput';
 import RemarkThread from './RemarkThread';
 import { useFeedback } from '../hooks/useFeedback';
 import { useModalDismiss } from '../hooks/useModalDismiss';
@@ -148,6 +149,9 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordError, setPasswordError] = useState('');
   const [passwordSuccess, setPasswordSuccess] = useState('');
+  // The password fields are uncontrolled (see PasswordInput); a new key is
+  // how they are emptied after a successful change.
+  const [passwordFormKey, setPasswordFormKey] = useState(0);
 
   const [selectedRequest, setSelectedRequest] = useState(null);
 
@@ -262,7 +266,6 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
   // these dependencies changes faster than a click.
   useEffect(() => {
     Promise.resolve().then(() => loadConfig());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -725,7 +728,6 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
             mobile: mobile.trim() || null
           };
           onUserUpdate(updatedUser);
-          localStorage.setItem('nrldc_session_user', JSON.stringify(updatedUser));
         }
       }
     } catch (err) {
@@ -763,6 +765,7 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
         setCurrentPassword('');
         setPassword('');
         setConfirmPassword('');
+        setPasswordFormKey(k => k + 1);
       }
     } catch (err) {
       setPasswordError(err.message || 'Failed to update password.');
@@ -1834,19 +1837,19 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
 
           {/* Security tab */}
           {settingsSubTab === 'security' && (
-            <form onSubmit={handlePasswordSubmit}>
+            <form onSubmit={handlePasswordSubmit} key={passwordFormKey} autoComplete="off">
               <Banner type="error" message={passwordError} />
 
               <Banner type="success" message={passwordSuccess} />
 
               <div className="form-group">
                 <label htmlFor="ud-current-password">Current Password</label>
-                <input id="ud-current-password" type="password" className="form-control" placeholder="Enter your current password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" required />
+                <PasswordInput id="ud-current-password" className="form-control" placeholder="Enter your current password" onChange={setCurrentPassword} required />
               </div>
 
               <div className="form-group">
                 <label htmlFor="ud-new-password">New Password</label>
-                <input id="ud-new-password" type="password" className="form-control" placeholder="Enter new password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" required />
+                <PasswordInput id="ud-new-password" className="form-control" placeholder="Enter new password" onChange={setPassword} required />
                 {password && (
                   <ul className="password-rules">
                     {PASSWORD_RULES.map(rule => {
@@ -1863,7 +1866,7 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
 
               <div className="form-group">
                 <label htmlFor="ud-confirm-new-password">Confirm New Password</label>
-                <input id="ud-confirm-new-password" type="password" className="form-control" placeholder="Verify password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" required />
+                <PasswordInput id="ud-confirm-new-password" className="form-control" placeholder="Verify password" onChange={setConfirmPassword} required />
                 {confirmPassword && password !== confirmPassword && (
                   <small style={{ color: 'var(--danger-text)', fontSize: '0.75rem' }}>Passwords do not match.</small>
                 )}

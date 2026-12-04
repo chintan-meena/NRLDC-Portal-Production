@@ -22,7 +22,7 @@
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
-const { DEFAULT_PASSWORD } = require('./utils/password');
+const { LEGACY_DEFAULT_PASSWORD } = require('./utils/password');
 const { getSetting } = require('./utils/settings');
 
 const FIX = process.argv.includes('--fix');
@@ -86,6 +86,38 @@ async function config(key, region = null) {
     ok(`SESSION_SECRET is set (${secret.length} characters)`);
   }
 
+  // ── Security audit settings ──────────────────────────────────────────────
+  // Each of these is a switch that exists for testing and undoes a fix the
+  // September 2026 security audit asked for.
+  head('Security audit settings');
+
+  if (process.env.BEHIND_TLS === 'true') {
+    ok('BEHIND_TLS is on — HSTS is sent and cookies are marked Secure');
+  } else {
+    bad('BEHIND_TLS is not "true"');
+    note('Over HTTPS this must be on: without it there is no HSTS, and the');
+    note('session cookie is not marked Secure.');
+  }
+  if (process.env.CAPTCHA === 'off') {
+    bad('CAPTCHA=off — sign-in, registration and recovery have no CAPTCHA');
+    note('Only for a load test on a staging server. Remove it from server/.env.');
+  } else {
+    ok('CAPTCHA is on');
+  }
+  if (process.env.SINGLE_SESSION === 'false') {
+    bad('SINGLE_SESSION=false — one account may be signed in from many browsers');
+  } else {
+    ok('One session per user');
+  }
+  if (process.env.EXPOSE_NODE_ID === 'true') {
+    bad('EXPOSE_NODE_ID=true — every response names the server host');
+  } else {
+    ok('Responses do not name the server host');
+  }
+  const idle = parseInt(process.env.SESSION_IDLE_MINUTES || '30');
+  if (idle > 30) warn(`SESSION_IDLE_MINUTES is ${idle} — the usual ceiling is 30`);
+  else ok(`Sessions end after ${idle} minutes of inactivity`);
+
   // ── Accounts ─────────────────────────────────────────────────────────────
   head('Accounts');
 
@@ -121,20 +153,22 @@ async function config(key, region = null) {
 
   const onDefault = [];
   for (const u of users.rows) {
-    if (await bcrypt.compare(DEFAULT_PASSWORD, u.password_hash)) onDefault.push(u);
+    if (await bcrypt.compare(LEGACY_DEFAULT_PASSWORD, u.password_hash)) onDefault.push(u);
   }
   if (onDefault.length === 0) {
-    ok(`No account is using the default password (checked all ${total})`);
+    ok(`No account is still on the old shared default password (checked all ${total})`);
   } else {
     const privileged = onDefault.filter(u => ['ADMIN', 'SUPERADMIN'].includes(u.role));
-    bad(`${onDefault.length} of ${total} accounts still use the default password "${DEFAULT_PASSWORD}"`);
+    bad(`${onDefault.length} of ${total} accounts are still on the old shared default password`);
     if (privileged.length > 0) {
       note(`including ${privileged.length} administrator account(s): `
         + privileged.map(a => `${a.username} (${a.role === 'SUPERADMIN' ? 'national' : a.region})`).join(', '));
     }
     const sample = onDefault.slice(0, 8).map(u => u.username).join(', ');
     note(`${sample}${onDefault.length > 8 ? `, and ${onDefault.length - 8} more` : ''}`);
-    note('Change the admin passwords first, then have users change theirs on first sign-in.');
+    note('That password is refused at sign-in, so these accounts cannot get in until it is replaced:');
+    note('the user can use "Forgot password?" (emailed code), an admin can set a temporary password,');
+    note('or run ./nrldc.sh set-password <username> on the server.');
   }
 
   const bypassed = users.rows.filter(u => u.bypass_2fa);

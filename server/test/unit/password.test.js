@@ -5,15 +5,30 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { DEFAULT_PASSWORD, validatePassword, generateCompliantPassword } = require('../../utils/password');
+const { LEGACY_DEFAULT_PASSWORD, isLegacyDefault, validatePassword, generateCompliantPassword } = require('../../utils/password');
 
 test('a compliant password passes', () => {
-  assert.equal(validatePassword('Password@123'), null);
+  assert.equal(validatePassword('Grid#Sched2026'), null);
   assert.equal(validatePassword('Str0ng!pass'), null);
 });
 
-test('the shipped default password satisfies its own policy', () => {
-  assert.equal(validatePassword(DEFAULT_PASSWORD), null);
+test('the old shared default is refused, in any letter case', () => {
+  assert.match(validatePassword(LEGACY_DEFAULT_PASSWORD), /publicly known/);
+  assert.ok(isLegacyDefault(LEGACY_DEFAULT_PASSWORD.toUpperCase()));
+  assert.ok(!isLegacyDefault('Grid#Sched2026'));
+});
+
+test('a lowercase letter is required', () => {
+  assert.match(validatePassword('ALLUPPER1@X'), /lowercase/);
+});
+
+test('a password may not contain the username', () => {
+  assert.match(validatePassword('Dadri#2026x', 'dadri@nrldc'), /username/);
+  assert.equal(validatePassword('Grid#Sched2026', 'dadri@nrldc'), null);
+});
+
+test('a password longer than 64 characters is refused', () => {
+  assert.match(validatePassword('Aa1@' + 'x'.repeat(61)), /at most 64/);
 });
 
 test('each rule is enforced independently', () => {

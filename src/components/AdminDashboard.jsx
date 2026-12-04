@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import PasswordInput from './PasswordInput';
 import { 
   getDiscrepancies, processDiscrepancy, getConfig, updateConfig, updateAdminPreference, 
   uploadFiles, testSMTPSettings, getOutages, getAdminCycleUploads, processOutageAdmin,
@@ -145,6 +146,9 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
   const [pwCurrent, setPwCurrent] = useState('');
   const [pwNew, setPwNew] = useState('');
   const [pwConfirm, setPwConfirm] = useState('');
+  // The three boxes are uncontrolled (PasswordInput), so nothing typed appears
+  // in the page; bumping the key empties them.
+  const [pwKey, setPwKey] = useState(0);
   const [pwError, setPwError] = useState('');
   const [pwSuccess, setPwSuccess] = useState('');
 
@@ -166,9 +170,13 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpSecure, setSmtpSecure] = useState(false);
   const [smtpUser, setSmtpUser] = useState('');
+  // The SMTP password is write-only: the server says whether one is stored,
+  // never what it is. The box is only for typing a replacement; bumping the
+  // key empties it.
   const [smtpPass, setSmtpPass] = useState('');
+  const [smtpPassSet, setSmtpPassSet] = useState(false);
+  const [smtpPassKey, setSmtpPassKey] = useState(0);
   const [smtpFrom, setSmtpFrom] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
 
   // SMTP Test States
   const [testRecipient, setTestRecipient] = useState('');
@@ -212,7 +220,9 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
       setSmtpPort(cfg.smtpPort || '587');
       setSmtpSecure(cfg.smtpSecure === true || cfg.smtpSecure === 'true');
       setSmtpUser(cfg.smtpUser || '');
-      setSmtpPass(cfg.smtpPass || '');
+      setSmtpPassSet(!!cfg.smtpPassSet);
+      setSmtpPass('');
+      setSmtpPassKey(k => k + 1);
       setSmtpFrom(cfg.smtpFrom || '');
     } catch (err) {
       console.error('[AdminDashboard] loadConfig error:', err.message);
@@ -285,7 +295,6 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
   // Settings are fetched once, not on every navigation.
   useEffect(() => {
     Promise.resolve().then(() => loadConfig());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Fetch immediately on entry.
@@ -510,7 +519,6 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
       if (onUserUpdate) {
         const updatedUser = { ...currentUser, preferred_landing: landingPref };
         onUserUpdate(updatedUser);
-        localStorage.setItem('nrldc_session_user', JSON.stringify(updatedUser));
       }
       setConfigSuccess(national
         ? 'Shared email and SMTP settings, and your preferences, updated successfully.'
@@ -534,7 +542,7 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
       setPwError('Please fill in both new password fields.');
       return;
     }
-    const policyError = validatePassword(pwNew);
+    const policyError = validatePassword(pwNew, currentUser.username);
     if (policyError) {
       setPwError(policyError);
       return;
@@ -551,6 +559,7 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
         setPwCurrent('');
         setPwNew('');
         setPwConfirm('');
+        setPwKey(k => k + 1);
       }
     } catch (err) {
       setPwError(err.message || 'Failed to update password.');
@@ -1830,11 +1839,16 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
               <div className="form-group">
                 <label htmlFor="ad-smtp-app-password">SMTP App Password</label>
                 <div style={{ position: 'relative' }}>
-                  <input id="ad-smtp-app-password" type={showPassword ? "text" : "password"} disabled={!national} className="form-control" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} />
-                  <button type="button" style={{ position: 'absolute', right: '10px', top: '10px', background: 'none', border: 'none', color: 'var(--accent-blue)', cursor: 'pointer' }} onClick={() => setShowPassword(!showPassword)}>
-                    {showPassword ? "Hide" : "Show"}
-                  </button>
+                  <PasswordInput key={smtpPassKey} id="ad-smtp-app-password" className="form-control"
+                    disabled={!national}
+                    placeholder={smtpPassSet ? 'Stored — type a new one only to replace it' : 'Not set'}
+                    onChange={setSmtpPass} />
                 </div>
+                <span className="settings-field-hint">
+                  {smtpPassSet
+                    ? 'A password is stored. It is never shown; leave this blank to keep it.'
+                    : 'No password is stored yet.'}
+                </span>
               </div>
 
               <div className="form-group">
@@ -1905,12 +1919,12 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
 
               <div className="form-group">
                 <label htmlFor="ad-current-password">Current Password</label>
-                <input id="ad-current-password" type="password" className="form-control" placeholder="Enter your current password" value={pwCurrent} onChange={(e) => setPwCurrent(e.target.value)} autoComplete="current-password" required />
+                <PasswordInput key={`cur-${pwKey}`} id="ad-current-password" className="form-control" placeholder="Enter your current password" onChange={setPwCurrent} required />
               </div>
 
               <div className="form-group">
                 <label htmlFor="ad-new-password">New Password</label>
-                <input id="ad-new-password" type="password" className="form-control" placeholder="Enter new password" value={pwNew} onChange={(e) => setPwNew(e.target.value)} autoComplete="new-password" required />
+                <PasswordInput key={`new-${pwKey}`} id="ad-new-password" className="form-control" placeholder="Enter new password" onChange={setPwNew} required />
                 {pwNew && (
                   <ul className="password-rules">
                     {PASSWORD_RULES.map(rule => {
@@ -1927,7 +1941,7 @@ export default function AdminDashboard({ currentUser, onUserUpdate, activeTab })
 
               <div className="form-group">
                 <label htmlFor="ad-confirm-new-password">Confirm New Password</label>
-                <input id="ad-confirm-new-password" type="password" className="form-control" placeholder="Verify password" value={pwConfirm} onChange={(e) => setPwConfirm(e.target.value)} autoComplete="new-password" required />
+                <PasswordInput key={`conf-${pwKey}`} id="ad-confirm-new-password" className="form-control" placeholder="Verify password" onChange={setPwConfirm} required />
                 {pwConfirm && pwNew !== pwConfirm && (
                   <small style={{ color: 'var(--danger-text)', fontSize: '0.75rem' }}>Passwords do not match.</small>
                 )}

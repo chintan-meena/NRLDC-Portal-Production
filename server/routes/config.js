@@ -1,7 +1,7 @@
 /**
  * routes/config.js — System configuration endpoints
  * GET   /api/config        → get all config values
- * PATCH /api/config        → update config values
+ * POST  /api/config/update → update config values
  */
 
 const express = require('express');
@@ -10,7 +10,8 @@ const pool = require('../db');
 const { logEvent } = require('../utils/log');
 const { requireAdmin, isAdmin, isSuperAdmin } = require('../middleware/auth');
 const { scopeToRegion } = require('../middleware/region');
-const { GLOBAL_REGION, isGlobalKey, setSetting, getNumber } = require('../utils/settings');
+const { GLOBAL_REGION, isGlobalKey, setSetting, getNumber, getSetting } = require('../utils/settings');
+const { unsealPasswords } = require('../auth/sealing');
 const { mailUsage } = require('../utils/mailer');
 
 // Only these keys may be written through the API. Anything else — including
@@ -69,8 +70,15 @@ router.get('/', async (req, res) => {
     const admin = isAdmin(req);
     const config = {};
     result.rows.forEach(row => {
-      // SMTP credentials are operational secrets — only admins receive them.
+      // SMTP settings are operational detail — only admins receive them.
       if (!admin && ADMIN_ONLY_KEYS(row.key)) return;
+      // The SMTP password is write-only: not even an admin gets it back, only
+      // whether one is set. Shown in a form, it sat in the page where anyone
+      // at the keyboard — or the browser's inspector — could read it.
+      if (row.key === 'smtpPass') {
+        config.smtpPassSet = !!(row.value && row.value.trim());
+        return;
+      }
       let val = row.value;
       if (val === 'true') val = true;
       else if (val === 'false') val = false;
@@ -85,9 +93,18 @@ router.get('/', async (req, res) => {
   }
 });
 
-// PATCH /api/config
-router.patch('/', requireAdmin, async (req, res) => {
-  const updates = req.body || {};
+// POST /api/config/update
+//
+// smtpPass arrives sealed like every other password. Left blank, the stored
+// one is kept — the form never has it to send back.
+router.post('/update', requireAdmin, unsealPasswords('smtpPass'), async (req, res) => {
+  // A `region` in the body is not a setting, and is never honoured: settings
+  // go to the caller's own region (below). Dropped here so it is not refused
+  // as an unknown key either.
+  const { region: _ignoredRegion, ...updates } = req.body || {};
+  if (updates.smtpPass === undefined || updates.smtpPass === null || String(updates.smtpPass).trim() === '') {
+    delete updates.smtpPass;
+  }
 
   const rejected = Object.keys(updates).filter(k => !WRITABLE_KEYS.has(k));
   if (rejected.length > 0) {
@@ -127,7 +144,7 @@ router.patch('/', requireAdmin, async (req, res) => {
     await logEvent('info',
       `Settings updated for ${region || GLOBAL_REGION} by "${req.auth.username}": `
       + JSON.stringify(redactSecrets(updates)));
-    res.json({ success: true, config: updates, region });
+    res.json({ success: true, config: redactSecrets(updates), region });
   } catch (err) {
     console.error('[CONFIG PATCH]', err);
     res.status(500).json({ error: 'Failed to update config.' });
@@ -172,8 +189,17 @@ router.get('/mail-usage', requireAdmin, async (req, res) => {
 const nodemailer = require('nodemailer');
 
 // POST /api/config/test-smtp
-router.post('/test-smtp', requireAdmin, async (req, res) => {
-  const { smtpHost, smtpPort, smtpSecure, smtpUser, smtpPass, smtpFrom, testRecipient } = req.body;
+//
+// Tests the settings on the form. With the password box left blank, the
+// stored password is used, since the form is never given it.
+router.post('/test-smtp', requireAdmin, unsealPasswords('smtpPass'), async (req, res) => {
+  const { smtpHost, smtpPort, smtpSecure, smtpUser, smtpFrom, testRecipient } = req.body;
+  let { smtpPass } = req.body;
+  if (!smtpPass) {
+    try {
+      smtpPass = await getSetting('smtpPass', null, '');
+    } catch { smtpPass = ''; }
+  }
   if (!smtpHost || !smtpPort || !smtpUser || !smtpPass || !testRecipient) {
     return res.status(400).json({ error: 'All SMTP settings and test recipient email are required.' });
   }
@@ -204,7 +230,16 @@ router.post('/test-smtp', requireAdmin, async (req, res) => {
     res.json({ success: true, message: 'SMTP credentials verified and test email sent successfully!' });
   } catch (err) {
     console.error('[SMTP TEST ERROR]', err);
-    res.status(500).json({ error: `SMTP verification failed: ${err.message}` });
+    // The error code says what kind of failure it was; the message can carry
+    // hostnames and server banners, so it stays in the server log.
+    const hint = {
+      EAUTH: 'the username or password was rejected',
+      ECONNECTION: 'the server could not be reached',
+      ETIMEDOUT: 'the connection timed out',
+      ESOCKET: 'the connection failed — check the port and the secure setting',
+      EDNS: 'the host name could not be resolved',
+    }[err.code];
+    res.status(500).json({ error: `SMTP verification failed${hint ? `: ${hint}` : ''}.` });
   }
 });
 

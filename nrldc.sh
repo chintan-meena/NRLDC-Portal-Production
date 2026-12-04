@@ -15,6 +15,8 @@
 #                              1000 discrepancies with attachments
 #   ./nrldc.sh unlock <user>   get an account back in: clears the lockout and
 #                              switches OFF its OTP requirement
+#   ./nrldc.sh set-password <user>  give an account a fresh one-off password,
+#                              printed once; it must be changed at sign-in
 #   ./nrldc.sh mail            today's email usage against the daily cap
 #   ./nrldc.sh harden          check the settings that matter on a live server
 #   ./nrldc.sh harden --fix    ...and turn OTP on for every account
@@ -231,7 +233,7 @@ cmd_seed() {
   printf '  Type %syes%s to continue: ' "$BOLD" "$OFF"
   read -r reply
   [ "$reply" = "yes" ] || die "Aborted. Use ./nrldc.sh migrate to update the schema without losing data."
-  (cd server && node seed.js) && ok "seeded — every account uses the password Password@123"
+  (cd server && node seed.js) && ok "seeded — the password for every account is printed above"
 }
 
 cmd_demo() {
@@ -287,7 +289,7 @@ cmd_start() {
         say "  ${BOLD}Portal:${OFF} ${BLUE}http://localhost:$VITE_PORT${OFF}   ${DIM}(Vite dev server)${OFF}"
         say "  ${BOLD}API:${OFF}    http://localhost:$PORT/api/health"
       fi
-      say "  ${BOLD}Login:${OFF}  admin@nrldc / Password@123"
+      say "  ${BOLD}Login:${OFF}  admin@nrldc  ${DIM}(no password? ./nrldc.sh set-password admin@nrldc)${OFF}"
       say ""
       say "  ${DIM}./nrldc.sh logs    follow the log${OFF}"
       say "  ${DIM}./nrldc.sh stop    stop the server${OFF}"
@@ -342,6 +344,52 @@ cmd_unlock() {
   say "  ${DIM}signs in with its password alone — no OTP${OFF}"
   say ""
   say "  ${DIM}Turn OTP back on from User Registry once email is working again.${OFF}"
+}
+
+# Give an account a fresh random password, printed once.
+#
+# The way back in for an administrator who is not on a password they know —
+# including accounts still on the old shared default, which sign-in now
+# refuses. The account must choose its own password at its next sign-in, and
+# its open sessions and trusted browsers are ended.
+cmd_set_password() {
+  local user="${1:-}"
+  [ -n "$user" ] || die "Which account? e.g. ./nrldc.sh set-password admin@nrldc"
+  step "Setting a one-off password for $user"
+
+  local pass; pass="$(cd server && node -e "
+    const { generateCompliantPassword } = require('./utils/password');
+    console.log(generateCompliantPassword(16));
+  ")"
+  local hash; hash="$(cd server && node -e "
+    console.log(require('bcryptjs').hashSync(process.argv[1], 10));
+  " "$pass")"
+
+  local q="${user//\'/\'\'}"
+  local out
+  out=$(psql -d "${PGDATABASE:-nrldc_db}" -v ON_ERROR_STOP=1 -tAqc "
+    INSERT INTO password_history (username, password_hash)
+      SELECT username, password_hash FROM users WHERE LOWER(username) = LOWER('$q');
+    UPDATE sessions SET ended_at = NOW(), ended_reason = 'password changed'
+     WHERE LOWER(username) = LOWER('$q') AND ended_at IS NULL;
+    DELETE FROM trusted_devices WHERE LOWER(username) = LOWER('$q');
+    UPDATE users
+       SET password_hash = '$hash', must_change_password = TRUE, locked = FALSE, locked_at = NULL, failed_attempts = 0
+     WHERE LOWER(username) = LOWER('$q')
+    RETURNING username;
+  " 2>&1) || die "Could not reach the database: $out"
+
+  if [ -z "$out" ]; then
+    die "No account called \"$user\". List them with:
+    psql -d ${PGDATABASE:-nrldc_db} -c 'SELECT username, role FROM users ORDER BY username'"
+  fi
+
+  say "  ${GREEN}OK${OFF} $out"
+  say ""
+  say "  ${BOLD}username${OFF}  $out"
+  say "  ${BOLD}password${OFF}  $pass"
+  say ""
+  say "  ${DIM}Shown once. They will be asked to choose their own at sign-in.${OFF}"
 }
 
 # What the day's mail has been spent on. The plan is small enough that this is
@@ -488,13 +536,14 @@ case "${1:-}" in
   seed)    cmd_seed ;;
   demo)    shift; cmd_demo "$@" ;;
   unlock)  shift; cmd_unlock "${1:-}" ;;
+  set-password) shift; cmd_set_password "${1:-}" ;;
   mail)    cmd_mail ;;
   harden)  shift; cmd_harden "$@" ;;
   promote)  shift; cmd_promote "${1:-}" ;;
   national) shift; cmd_national "${1:-}" ;;
   regions) cmd_regions ;;
   ""|-h|--help|help)
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *) die "Unknown command: $1 (try ./nrldc.sh help)" ;;
 esac

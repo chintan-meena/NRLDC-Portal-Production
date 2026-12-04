@@ -1,5 +1,11 @@
 const express = require('express');
 const router = express.Router();
+
+// Ids in the path are numbers. Anything else is answered as "not found" here,
+// rather than reaching the database and coming back as a 500.
+router.param('id', (req, res, next, value) => (
+  /^\d{1,9}$/.test(String(value)) ? next() : res.status(404).json({ error: 'That record does not exist.' })
+));
 const pool = require('../db');
 const { logEvent } = require('../utils/log');
 const { requireAdmin, isAdmin } = require('../middleware/auth');
@@ -15,7 +21,13 @@ const { getBoolean } = require('../utils/settings');
  */
 async function requireOutagesEnabled(req, res, next) {
   try {
-    const enabled = await getBoolean('feature_outages', req.auth?.region, true);
+    // The switch is per region. A national account belongs to none and reads
+    // every region, so one region's switch does not close the screen for it —
+    // falling back to the default region's switch showed it a tab that only
+    // ever answered "switched off".
+    const enabled = req.auth?.region
+      ? await getBoolean('feature_outages', req.auth.region, true)
+      : true;
     if (!enabled) {
       return res.status(403).json({ error: 'The Unit Outages feature is currently switched off by the administrator.' });
     }
@@ -164,8 +176,8 @@ router.post('/', async (req, res) => {
   }
 });
 
-// PATCH /api/outages/:id/process — Approve or Reject outage (admin)
-router.patch('/:id/process', requireAdmin, requireOutageInRegion, async (req, res) => {
+// POST /api/outages/:id/process — Approve or Reject outage (admin)
+router.post('/:id/process', requireAdmin, requireOutageInRegion, async (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
 
@@ -191,8 +203,8 @@ router.patch('/:id/process', requireAdmin, requireOutageInRegion, async (req, re
   }
 });
 
-// PATCH /api/outages/:id — Admin edit outage entry
-router.patch('/:id', requireAdmin, requireOutageInRegion, async (req, res) => {
+// POST /api/outages/:id/update — Admin edit outage entry
+router.post('/:id/update', requireAdmin, requireOutageInRegion, async (req, res) => {
   const { id } = req.params;
   const { unit_number, outage_type, outage_from, outage_to, reason, status } = req.body;
 
@@ -264,8 +276,8 @@ router.patch('/:id', requireAdmin, requireOutageInRegion, async (req, res) => {
   }
 });
 
-// DELETE /api/outages/:id — Admin delete outage entry
-router.delete('/:id', requireAdmin, requireOutageInRegion, async (req, res) => {
+// POST /api/outages/:id/delete — Admin delete outage entry
+router.post('/:id/delete', requireAdmin, requireOutageInRegion, async (req, res) => {
   const { id } = req.params;
   try {
     const result = await pool.query('DELETE FROM outages WHERE id = $1 RETURNING *', [id]);
@@ -286,6 +298,12 @@ router.get('/download-excel', requireAdmin, async (req, res) => {
 
   if (!fromDate || !toDate) {
     return res.status(400).json({ error: 'From Date and To Date query parameters are mandatory.' });
+  }
+  // They end up in a SQL parameter and in the download's filename header;
+  // anything but a plain date is refused rather than passed along.
+  const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+  if (!ISO_DATE.test(String(fromDate)) || !ISO_DATE.test(String(toDate))) {
+    return res.status(400).json({ error: 'Dates must be in YYYY-MM-DD form.' });
   }
 
   try {
@@ -320,11 +338,16 @@ router.get('/download-excel', requireAdmin, async (req, res) => {
       const fromStr = formatDateDMYHM(row.outage_from);
       const toStr = formatDateDMYHM(row.outage_to);
 
-      // Escape fields containing commas or quotes
+      // Escape fields containing commas or quotes. A field that starts like a
+      // formula (= + - @, or a tab or carriage return before one) is prefixed
+      // with an apostrophe, so a reason typed as =HYPERLINK(...) opens in
+      // Excel as text rather than as a live formula (CSV injection).
       const escape = (val) => {
         if (val === null || val === undefined) return '';
-        const s = String(val).replace(/"/g, '""');
-        return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s}"` : s;
+        let s = String(val);
+        if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+        s = s.replace(/"/g, '""');
+        return s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r') ? `"${s}"` : s;
       };
 
       csv += `${escape(timestampStr)},${escape(row.generator_name)},${escape(row.unit_number)},${escape(row.outage_type)},${escape(fromStr)},${escape(toStr)},${escape(row.reason)}\n`;
@@ -337,7 +360,7 @@ router.get('/download-excel', requireAdmin, async (req, res) => {
     res.send(csv);
   } catch (err) {
     console.error('[OUTAGES DOWNLOAD CSV]', err);
-    res.status(500).json({ error: 'Failed to generate outage report: ' + err.message });
+    res.status(500).json({ error: 'Failed to generate the outage report.' });
   }
 });
 

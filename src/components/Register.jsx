@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useRef, useState, useEffect } from 'react';
 import { registerAccount, searchWbesForRegistration } from '../services/db';
 import { downloadRegistrationPdf } from '../utils/registrationPdf';
 import { RULES as PASSWORD_RULES, validatePassword } from '../utils/password';
@@ -9,6 +9,8 @@ import { categoryLabel } from '../utils/categories';
 import { isTraderCategory } from '../utils/trade';
 import { deriveSignupType, isQcaSignupType } from '../utils/wbesTypes';
 import AcronymPicker from './AcronymPicker';
+import PasswordInput from './PasswordInput';
+import Captcha from './Captcha';
 import { UserPlus, ArrowLeft, CheckCircle2, Building2, Lock, Download } from 'lucide-react';
 
 /**
@@ -23,6 +25,7 @@ import { UserPlus, ArrowLeft, CheckCircle2, Building2, Lock, Download } from 'lu
  * approving.
  */
 export default function Register({ onBackToLogin }) {
+  const captchaRef = useRef(null);
   // Auto-filled from the chosen WBES acronym; the applicant does not type these.
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
@@ -112,7 +115,7 @@ export default function Register({ onBackToLogin }) {
       setError('Enter the name of your coordinating agency.');
       return;
     }
-    const policyError = validatePassword(password);
+    const policyError = validatePassword(password, username.trim());
     if (policyError) { setError(policyError); return; }
     if (password !== confirmPassword) { setError('The two passwords do not match.'); return; }
 
@@ -131,10 +134,16 @@ export default function Register({ onBackToLogin }) {
         region,
         qca_name: isQca ? qcaName.trim() : null,
         password,
+        ...(await captchaRef.current?.answer()),
       });
+      // Nothing keeps the password once it has been sent.
+      setPassword('');
+      setConfirmPassword('');
       setSubmitted(res);
     } catch (err) {
       setError(err.message || 'Could not submit your registration.');
+      // Each picture is good for one attempt.
+      captchaRef.current?.refresh();
     } finally {
       setSubmitting(false);
     }
@@ -197,7 +206,7 @@ export default function Register({ onBackToLogin }) {
 
         <Banner type="error" message={error} />
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} autoComplete="off">
           <fieldset className="register-section">
             <legend><Building2 size={14} /> Who is registering</legend>
 
@@ -304,8 +313,7 @@ export default function Register({ onBackToLogin }) {
 
             <div className="form-group">
               <label htmlFor="reg-password">Password</label>
-              <input id="reg-password" type="password" className="form-control" value={password}
-                autoComplete="new-password" onChange={(e) => setPassword(e.target.value)} required />
+              <PasswordInput id="reg-password" className="form-control" onChange={setPassword} required />
               {password && (
                 <ul className="password-rules">
                   {PASSWORD_RULES.map(rule => {
@@ -322,13 +330,14 @@ export default function Register({ onBackToLogin }) {
 
             <div className="form-group">
               <label htmlFor="reg-confirm">Confirm password</label>
-              <input id="reg-confirm" type="password" className="form-control" value={confirmPassword}
-                autoComplete="new-password" onChange={(e) => setConfirmPassword(e.target.value)} required />
+              <PasswordInput id="reg-confirm" className="form-control" onChange={setConfirmPassword} required />
               {confirmPassword && password !== confirmPassword && (
                 <small style={{ color: 'var(--danger-text)', fontSize: '0.75rem' }}>The two passwords do not match.</small>
               )}
             </div>
           </fieldset>
+
+          <Captcha ref={captchaRef} id="reg-captcha" disabled={submitting} />
 
           <button type="submit" className="btn btn-primary" style={{ width: '100%', marginTop: '4px' }} disabled={submitting}>
             <UserPlus size={16} />

@@ -54,7 +54,7 @@ NODE_ENV= node server/seed.js     # first time only — this DROPS everything
 ```
 
 `seed.js` and `demo_seed.js` refuse to run when `NODE_ENV=production`, because
-both drop real data and recreate accounts sharing one default password with OTP
+both drop real data and recreate accounts sharing one password with OTP
 switched off. The `NODE_ENV=` prefix above is the deliberate override, and it is
 correct only on an empty database.
 
@@ -72,6 +72,67 @@ balancer and stop exposing port 8102 directly.
 The application already expects this: HSTS is enabled under `NODE_ENV=production`,
 and `TRUST_PROXY_HOPS` tells the rate limiter how many proxies sit in front so it
 throttles the real client rather than the proxy.
+
+### Harden the proxy too
+
+Several findings in the September 2026 security audit came from the proxies in
+front of the app, not from the app: the `Server: nginx` banner, `X-Powered-By:
+ARR/3.0` from IIS, nginx's own 404 page for an `OPTIONS` request, and security
+headers sent twice with conflicting values. The application cannot remove
+headers that something in front of it adds, so these have to be fixed there.
+
+**nginx** (inside the `server` block for the portal):
+
+```nginx
+server_tokens off;                      # no version in the banner or error pages
+more_clear_headers Server;              # no banner at all — needs the headers-more module
+proxy_hide_header X-Powered-By;         # drops ARR/3.0 if IIS sits behind nginx
+
+# Only the methods the portal uses. Everything else — OPTIONS, TRACE, PUT,
+# PATCH, DELETE — is refused here, before it reaches anything.
+if ($request_method !~ ^(GET|HEAD|POST)$) { return 405; }
+
+# nginx's built-in error pages name the server. Answer with a plain one.
+error_page 400 403 404 405 500 502 503 504 /error.html;
+location = /error.html { internal; default_type text/html; return 200 '<!doctype html><title>Error</title><p>The request could not be completed.</p>'; }
+```
+
+**IIS / ARR** (if it is in the chain), in `web.config` or at server level:
+
+```xml
+<system.webServer>
+  <security>
+    <requestFiltering removeServerHeader="true">
+      <verbs allowUnlisted="false">
+        <add verb="GET" allowed="true" /><add verb="HEAD" allowed="true" />
+        <add verb="POST" allowed="true" />
+      </verbs>
+    </requestFiltering>
+  </security>
+  <httpProtocol>
+    <customHeaders>
+      <remove name="X-Powered-By" />
+    </customHeaders>
+  </httpProtocol>
+</system.webServer>
+```
+
+**Do not add security headers at the proxy.** The app already sends CSP,
+`X-Frame-Options: DENY`, `X-XSS-Protection: 1; mode=block`,
+`X-Content-Type-Options` and (with `BEHIND_TLS=true`) HSTS. The audit saw each
+of these twice, once from the app and once from the proxy, with different
+values. Remove the proxy's copies. The exception is a proxy that serves the
+built frontend itself instead of passing it to Node: it must then send the same
+headers for those files. The built `index.html` carries its own CSP as a
+`<meta>` tag either way.
+
+**Count the proxies.** nginx in front of IIS/ARR in front of Node is two hops, so
+set `TRUST_PROXY_HOPS=2`. With the wrong number, the sign-in limiter either sees
+every user as the proxy's address (one person's failed logins block everyone) or
+lets a client pick its own address. From the server itself,
+`curl http://localhost:3001/api/health` shows `trustProxyHops`. A request routed
+through the proxies with `EXPOSE_NODE_ID=true` set temporarily shows the
+`clientIp` the app derived. It should be the caller's real address.
 
 ---
 
@@ -229,6 +290,43 @@ npm install && (cd server && npm install)
 
 `migrate` is additive and never drops data. The server refuses to start against
 a schema older than the code, and says which command to run.
+
+### The security-audit release (October 2026)
+
+This release closes the September 2026 VAPT findings and the ones a re-audit
+was likely to raise. What changes for users the first time it is deployed:
+
+- **Everyone signs in again.** Sessions moved from a token in browser storage
+  to an HttpOnly cookie backed by the new `sessions` table, so earlier sign-ins
+  are not recognised.
+- **A CAPTCHA** appears on sign-in, registration and both password-recovery
+  forms: a distorted picture of six characters, drawn on the server, plus a
+  proof of work the browser solves unseen in about a second. Nothing is
+  fetched from outside. `CAPTCHA_POW_MAX` in `server/.env` sets the work.
+- **There is no default password any more.** Creating an account, resetting
+  one and approving a reset request all ask the administrator to type a
+  temporary password; it is never emailed. Whoever is on a password someone
+  else set is taken straight to a "Choose your own password" screen and can do
+  nothing else until they do.
+- **The old default, `Password@123`, stops working.** It was in the frontend
+  bundle, so anyone could read it. Sign-in refuses it, for every account.
+  Run `./nrldc.sh harden` before deploying: it lists the accounts still on it.
+  Their owners use *Forgot password?* (emailed code); an administrator can set
+  a temporary password; and `./nrldc.sh set-password <user>` on the server
+  prints a one-off password — use that for any administrator still on it.
+- **The SMTP password is write-only.** System Parameters shows whether one is
+  stored, never the password itself; leave the box blank to keep it.
+- **Sessions end** after 30 minutes without activity, and when the same account
+  signs in from another browser.
+- **Passwords** now also need a lowercase letter, may not contain the username,
+  and may not repeat one of the last four.
+- **Only GET, HEAD and POST** reach the API. Edits and deletions are POSTs to
+  `…/update`, `…/delete` and so on.
+
+Set `BEHIND_TLS=true` once the portal is reached over HTTPS: it marks the
+session cookie `Secure` as well as turning on HSTS. Then run
+`./nrldc.sh harden`. Its "Security audit settings" section must show no
+failures before go-live.
 
 ---
 

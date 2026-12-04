@@ -1,7 +1,7 @@
 /**
  * routes/logs.js — System log endpoints
  * GET    /api/logs   → recent entries for the caller's region (newest first)
- * DELETE /api/logs   → clear the caller's region's entries
+ * POST /api/logs/clear → clear the caller's region's entries
  *
  * Mounted behind requireAdmin in index.js.
  */
@@ -37,12 +37,12 @@ router.get('/', async (req, res) => {
   }
 });
 
-// DELETE /api/logs
+// POST /api/logs/clear
 //
 // Clears this region's entries only. The unattributed ones are left alone:
 // they are shown to every admin, so any one of them clearing the lot would
 // take away what the others are reading.
-router.delete('/', async (req, res) => {
+router.post('/clear', async (req, res) => {
   try {
     const region = regionScope(req);
     if (!region) {

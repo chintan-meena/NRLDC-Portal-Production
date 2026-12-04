@@ -19,7 +19,7 @@
  *   a handful of past (Approved) transfers, plus live Pending / Rejected ones
  *   ~5–10 discrepancies per day across the year, in every status
  *
- * Every seeded account signs in with the standard default password and has OTP
+ * Every seeded account signs in with one generated password (printed at the end) and has OTP
  * bypassed, so the portal is usable without a mail server.
  */
 
@@ -27,7 +27,11 @@ require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const bcrypt = require('bcryptjs');
 const pool = require('./db');
 const { withTransaction } = require('./db');
-const { DEFAULT_PASSWORD } = require('./utils/password');
+const { generateCompliantPassword } = require('./utils/password');
+
+// Fresh for each run unless SEED_PASSWORD is set; printed at the end. There is
+// no fixed default: the old one was public and is refused at sign-in.
+const SEED_PASSWORD = process.env.SEED_PASSWORD || generateCompliantPassword(14);
 const { usernameFromAcronym } = require('./utils/usernames');
 const { condense } = require('./utils/timeBlocks');
 const { DISCREPANCY_TYPES } = require('./utils/discrepancyTypes');
@@ -194,7 +198,7 @@ function discrepancyType() {
 
 async function main() {
   console.time('seed');
-  const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
 
   await withTransaction(async (client) => {
     // ── 1. Fresh start: keep only the RLDC/NLDC admins and the WBES register ──
@@ -506,7 +510,7 @@ async function main() {
   console.log(`    by status          : ${perStatus.rows.map((x) => `${x.status} ${x.n}`).join(', ')}`);
   console.log(`    transfers          : ${transfers.rows.map((x) => `${x.status} ${x.n}`).join(', ')}`);
   console.log('');
-  console.log(`    Every seeded account signs in with:  ${DEFAULT_PASSWORD}   (OTP bypassed)`);
+  console.log(`    Every seeded account signs in with:  ${SEED_PASSWORD}   (OTP bypassed)`);
   console.log(`    e.g.  seednr_bhadla_s1@nrldc  ·  seedqca_thar_nr@nrldc  ·  seeder_wb_state@erldc`);
   console.log('');
   console.timeEnd('seed');

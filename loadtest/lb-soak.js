@@ -1,3 +1,4 @@
+/* global __ENV */
 /**
  * lb-soak.js — Concurrent load against the portal behind its load balancer.
  *
@@ -25,6 +26,16 @@
  *   k6 run -e BASE_URL=http://localhost:8102 -e PROFILE=smoke loadtest/lb-soak.js
  *
  * Install k6: brew install k6   (or https://k6.io/docs/get-started/installation/)
+ * Needs k6 v0.57 or later, for the global Web Crypto API used to seal the
+ * password (the server refuses one sent as typed — see server/auth/sealing.js).
+ *
+ * Run it against servers started with CAPTCHA=off and SINGLE_SESSION=false.
+ * A script cannot read the CAPTCHA, and every virtual user signs in as the same
+ * account, so with one-session-per-user each sign-in would end the others'.
+ * Both are for a staging server only; ./nrldc.sh harden flags them.
+ *
+ * Responses only say which backend served them when the servers run with
+ * EXPOSE_NODE_ID=true; it is off by default because it names the host.
  *
  * ── Before pointing this at production ────────────────────────────────────
  * This signs in repeatedly and reads real endpoints. Two settings in the
@@ -146,27 +157,50 @@ export function setup() {
   return { startedAt: Date.now() };
 }
 
-export default function () {
+/** Seal the password against a fresh challenge, as the browser does. */
+async function sealedPassword() {
+  const challenge = http.get(`${BASE}/api/auth/challenge`, { tags: { name: 'challenge' } }).json();
+  const der = Uint8Array.from(atob(challenge.publicKey), c => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('spki', der, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+  const plain = new TextEncoder().encode(JSON.stringify({ p: PASSWORD, n: challenge.nonce }));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, key, plain));
+  let binary = '';
+  for (const byte of cipher) binary += String.fromCharCode(byte);
+  return `sealed:v1:${btoa(binary)}`;
+}
+
+export default async function () {
   const state = { lastNode: null, movedThisIteration: false };
 
   // ── Sign in ───────────────────────────────────────────────────────────────
   const login = http.post(`${BASE}/api/auth/login`,
-    JSON.stringify({ username: USERNAME, password: PASSWORD }),
-    { headers: { 'Content-Type': 'application/json' }, tags: { name: 'login' } });
+    JSON.stringify({ username: USERNAME, password: await sealedPassword() }),
+    { headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, tags: { name: 'login' } });
 
   loginTime.add(login.timings.duration);
-  const loginProblem = classify(login);
+  classify(login);
   attribute(login, state);
 
   const body = login.status === 200 ? login.json() : {};
-  const token = body.token;
+  // The session arrives as an HttpOnly cookie, which k6 keeps in the VU's
+  // cookie jar and sends on the requests below by itself.
+  const signedIn = !!body.user;
 
   check(login, {
     'login returned 200': (r) => r.status === 200,
-    'login issued a token or asked for an OTP': () => !!token || body.requiresOTP === true,
+    'login signed in or asked for an OTP': () => signedIn || body.requiresOTP === true,
   });
 
-  if (!token) {
+  if (body.user && body.user.must_change_password) {
+    // Every request but the password change is refused with 403 for this
+    // account, so the run would measure nothing but refusals.
+    console.error('The load-test account is on the default (or an admin-set) password. Sign in once ' +
+                  'in the browser, choose a password, and pass it as PASSWORD.');
+    sleep(1);
+    return;
+  }
+
+  if (!signedIn) {
     // requiresOTP means the account needs a code — it cannot be load-tested.
     // Anything else is a genuine failure, already classified above.
     if (body.requiresOTP) {
@@ -177,7 +211,7 @@ export default function () {
     return;
   }
 
-  const auth = { headers: { Authorization: `Bearer ${token}` } };
+  const auth = { headers: { 'X-Requested-With': 'XMLHttpRequest' } };
 
   // ── Read the endpoints a real session actually uses ──────────────────────
   const journey = [
@@ -217,7 +251,7 @@ export default function () {
     sleep(0.3);
   }
 
-  // Sign out so revoked-token rows do not pile up over a long run.
+  // Sign out, so the run does not leave open sessions behind.
   http.post(`${BASE}/api/auth/logout`, null, { ...auth, tags: { name: 'logout' } });
 
   sleep(1);

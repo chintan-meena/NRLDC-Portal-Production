@@ -22,7 +22,9 @@ const pool = require('../db');
 const { withTransaction } = require('../db');
 const { requireSuperAdmin } = require('../middleware/auth');
 const { logEvent } = require('../utils/log');
-const { DEFAULT_PASSWORD, validatePassword } = require('../utils/password');
+const { validatePassword } = require('../utils/password');
+const { unsealPasswords } = require('../auth/sealing');
+const { disposableEmailError } = require('../utils/disposableEmail');
 const { refresh, regionExists } = require('../utils/regionRegistry');
 const { usernameForRegion, ACRONYM_RULE } = require('../utils/usernames');
 
@@ -74,7 +76,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/regions — create a region, and its first administrator with it.
-router.post('/', async (req, res) => {
+router.post('/', unsealPasswords('adminPassword'), async (req, res) => {
   const { acronym, name, adminUsername, adminName, adminEmail, adminPassword } = req.body || {};
 
   const code = String(acronym || '').trim().toUpperCase();
@@ -95,9 +97,16 @@ router.post('/', async (req, res) => {
   // outside it.
   const username = usernameForRegion(adminUsername || 'admin', code);
 
-  const password = adminPassword && String(adminPassword).trim() ? String(adminPassword) : DEFAULT_PASSWORD;
-  const passwordError = validatePassword(password);
+  // No default: the national administrator types the first password and
+  // passes it on; the new administrator replaces it at first sign-in.
+  if (!adminPassword || !String(adminPassword).trim()) {
+    return res.status(400).json({ error: 'Type an initial password for the administrator.' });
+  }
+  const password = String(adminPassword);
+  const passwordError = validatePassword(password, username);
   if (passwordError) return res.status(400).json({ error: passwordError });
+  const emailError = disposableEmailError(adminEmail);
+  if (emailError) return res.status(400).json({ error: emailError });
 
   try {
     const outcome = await withTransaction(async (client) => {
@@ -126,8 +135,9 @@ router.post('/', async (req, res) => {
       const hash = await bcrypt.hash(password, HASH_ROUNDS);
       await client.query(
         `INSERT INTO users (username, name, role, region, email, password_hash, energy_category,
-                            locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym)
-         VALUES ($1, $2, 'ADMIN', $3, $4, $5, 'ISGS', FALSE, 0, FALSE, FALSE, '')`,
+                            locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym,
+                            must_change_password)
+         VALUES ($1, $2, 'ADMIN', $3, $4, $5, 'ISGS', FALSE, 0, FALSE, FALSE, '', TRUE)`,
         [username, String(adminName).trim(), code, String(adminEmail).trim(), hash]
       );
 
@@ -155,7 +165,6 @@ router.post('/', async (req, res) => {
       success: true,
       acronym: code,
       administrator: outcome.username,
-      usedDefaultPassword: password === DEFAULT_PASSWORD,
       message: `${code} created. Its administrator "${outcome.username}" can now sign in and add the region's users.`,
     });
   } catch (err) {
@@ -164,9 +173,9 @@ router.post('/', async (req, res) => {
   }
 });
 
-// PATCH /api/regions/:acronym — rename or suspend. The acronym never changes:
+// POST /api/regions/:acronym/update — rename or suspend. The acronym never changes:
 // it is the namespace every username in the region is built on.
-router.patch('/:acronym', async (req, res) => {
+router.post('/:acronym/update', async (req, res) => {
   const code = String(req.params.acronym || '').toUpperCase();
   const { name, status } = req.body || {};
 
@@ -216,7 +225,7 @@ router.patch('/:acronym', async (req, res) => {
 // Deliberately not the general user-creation route: an administrator has no
 // WBES acronym (that names a plant, not a person), and that route requires
 // one.
-router.post('/:acronym/admins', async (req, res) => {
+router.post('/:acronym/admins', unsealPasswords('adminPassword'), async (req, res) => {
   const code = String(req.params.acronym || '').trim().toUpperCase();
   const { adminUsername, adminName, adminEmail, adminPassword } = req.body || {};
 
@@ -229,9 +238,16 @@ router.post('/:acronym/admins', async (req, res) => {
     return res.status(400).json({ error: 'That username cannot be used. Use letters, digits, dots or hyphens.' });
   }
 
-  const password = adminPassword && String(adminPassword).trim() ? String(adminPassword) : DEFAULT_PASSWORD;
-  const passwordError = validatePassword(password);
+  // No default: the national administrator types the first password and
+  // passes it on; the new administrator replaces it at first sign-in.
+  if (!adminPassword || !String(adminPassword).trim()) {
+    return res.status(400).json({ error: 'Type an initial password for the administrator.' });
+  }
+  const password = String(adminPassword);
+  const passwordError = validatePassword(password, username);
   if (passwordError) return res.status(400).json({ error: passwordError });
+  const emailError = disposableEmailError(adminEmail);
+  if (emailError) return res.status(400).json({ error: emailError });
 
   try {
     // Checked against the table, not the cache: creating an account somewhere
@@ -262,8 +278,9 @@ router.post('/:acronym/admins', async (req, res) => {
       const hash = await bcrypt.hash(password, HASH_ROUNDS);
       await client.query(
         `INSERT INTO users (username, name, role, region, email, password_hash, energy_category,
-                            locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym)
-         VALUES ($1, $2, 'ADMIN', $3, $4, $5, 'ISGS', FALSE, 0, FALSE, FALSE, '')`,
+                            locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym,
+                            must_change_password)
+         VALUES ($1, $2, 'ADMIN', $3, $4, $5, 'ISGS', FALSE, 0, FALSE, FALSE, '', TRUE)`,
         [username, String(adminName).trim(), code, String(adminEmail).trim(), hash]
       );
 
@@ -280,7 +297,6 @@ router.post('/:acronym/admins', async (req, res) => {
       success: true,
       acronym: code,
       administrator: outcome.username,
-      usedDefaultPassword: password === DEFAULT_PASSWORD,
       message: `"${outcome.username}" now administers ${code} and can sign in to add the region's users.`,
     });
   } catch (err) {
@@ -366,7 +382,7 @@ router.post('/:acronym/admins/promote', async (req, res) => {
   }
 });
 
-// DELETE /api/regions/:acronym/admins/:username — remove an administrator.
+// POST /api/regions/:acronym/admins/:username/delete — remove an administrator.
 //
 // For an administrator assigned to the wrong region, or simply no longer
 // wanted. It demotes them to an ordinary user of the region — safe, reversible,
@@ -379,7 +395,7 @@ router.post('/:acronym/admins/promote', async (req, res) => {
 // admin created by mistake. If anything on record still refers to it, the
 // delete is refused by the database and we fall back to demoting, so history is
 // never torn out from under a filing.
-router.delete('/:acronym/admins/:username', async (req, res) => {
+router.post('/:acronym/admins/:username/delete', async (req, res) => {
   const code = String(req.params.acronym || '').trim().toUpperCase();
   const username = String(req.params.username || '').trim();
   const hard = req.query.hard === '1' || req.query.hard === 'true';

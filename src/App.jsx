@@ -1,6 +1,7 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
-import { initDB, logout } from './services/db';
+import { initDB, logout, getSession, SESSION_ENDED_EVENT, PASSWORD_CHANGE_EVENT } from './services/db';
 import Login from './components/Login';
+import ForcePasswordChange from './components/ForcePasswordChange';
 import Navbar from './components/Navbar';
 
 // The three heavy screens are code-split so they load on demand rather than
@@ -56,34 +57,47 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [, setDbInitialized] = useState(false);
+  // Until the session check answers, nothing is shown — not the login screen
+  // flashing up for someone who is in fact signed in.
+  const [checkingSession, setCheckingSession] = useState(true);
+  // Why the last session ended, shown on the sign-in screen.
+  const [sessionNotice, setSessionNotice] = useState('');
+
+  const enterPortal = (user) => {
+    setCurrentUser(user);
+    setActiveTab(ADMIN_ROLES.includes(user.role) ? 'requests' : 'dashboard');
+  };
 
   useEffect(() => {
     // No-op now (DB is managed by backend), but kept for compatibility
     initDB();
     Promise.resolve().then(() => setDbInitialized(true));
 
-    // Resume session from localStorage if exists
-    // A cached user is only usable alongside a session token — otherwise the
-    // session predates token auth, or the token was cleared on expiry.
-    const cachedUser = localStorage.getItem('nrldc_session_user');
-    const hasToken = !!localStorage.getItem('nrldc_session_token');
-    if (cachedUser && !hasToken) {
+    // Copies left by the old token-in-storage sign-in mean nothing any more.
+    try {
       localStorage.removeItem('nrldc_session_user');
-    } else if (cachedUser) {
-      try {
-        const parsed = JSON.parse(cachedUser);
-        Promise.resolve().then(() => {
-          setCurrentUser(parsed);
-          if (ADMIN_ROLES.includes(parsed.role)) {
-            setActiveTab('requests');
-          } else {
-            setActiveTab('dashboard');
-          }
-        });
-      } catch {
-        localStorage.removeItem('nrldc_session_user');
-      }
-    }
+      localStorage.removeItem('nrldc_session_token');
+    } catch { /* storage unavailable */ }
+
+    // The session is an HttpOnly cookie this page cannot read, so ask the
+    // server whose it is. Nothing about it is kept in the browser's storage.
+    getSession()
+      .then(user => { if (user) enterPortal(user); })
+      .finally(() => setCheckingSession(false));
+
+    const onSessionEnded = (e) => {
+      setCurrentUser(null);
+      setSessionNotice(e.detail || 'Your session has ended. Please sign in again.');
+    };
+    const onPasswordChangeDue = () => {
+      setCurrentUser(u => (u ? { ...u, must_change_password: true } : u));
+    };
+    window.addEventListener(SESSION_ENDED_EVENT, onSessionEnded);
+    window.addEventListener(PASSWORD_CHANGE_EVENT, onPasswordChangeDue);
+    return () => {
+      window.removeEventListener(SESSION_ENDED_EVENT, onSessionEnded);
+      window.removeEventListener(PASSWORD_CHANGE_EVENT, onPasswordChangeDue);
+    };
   }, []);
 
   // Keep the browser tab's title in step with the screen the user is on.
@@ -93,27 +107,26 @@ export default function App() {
   }, [activeTab, currentUser]);
 
   const handleLoginSuccess = (user) => {
-    setCurrentUser(user);
-    // Cache session
-    localStorage.setItem('nrldc_session_user', JSON.stringify(user));
-    if (ADMIN_ROLES.includes(user.role)) {
-      setActiveTab('requests');
-    } else {
-      setActiveTab('dashboard');
-    }
+    setSessionNotice('');
+    enterPortal(user);
   };
 
   const handleLogout = async () => {
-    // Revoke the token server-side first, then drop the local session.
+    // End the session server-side, which also clears the cookie.
     await logout();
     setCurrentUser(null);
+    setSessionNotice('');
     setActiveTab('dashboard');
   };
+
+  if (checkingSession) return <div className="app-container" />;
 
   return (
     <div className="app-container">
       {!currentUser ? (
-        <Login onLoginSuccess={handleLoginSuccess} />
+        <Login key={sessionNotice} notice={sessionNotice} onLoginSuccess={handleLoginSuccess} />
+      ) : currentUser.must_change_password ? (
+        <ForcePasswordChange user={currentUser} onDone={setCurrentUser} onLogout={handleLogout} />
       ) : (
         <>
           <Navbar

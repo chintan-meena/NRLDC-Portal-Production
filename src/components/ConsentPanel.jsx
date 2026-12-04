@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { decideConsent, recordOfflineConsent, resolveUnmannedCorrector, uploadFiles } from '../services/db';
+import { decideConsent, recordOfflineConsent, resolveUnmannedCorrector, uploadFiles, downloadFile } from '../services/db';
 import { consentSummary, isTrade } from '../utils/trade';
 import { originalFilename } from '../utils/filenames';
 import { ACCEPT_ATTRIBUTE, MAX_UPLOAD_MB, validateFiles } from '../utils/uploads';
@@ -172,10 +172,10 @@ export default function ConsentPanel({ request, currentUser, onDone, notify }) {
         {request.consent_files?.length > 0 && (
           <p style={{ marginTop: '6px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
             {request.consent_files.map((f, i) => (
-              <a key={i} className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '4px 8px' }}
-                href={`/upload/${encodeURIComponent(f)}`} target="_blank" rel="noreferrer">
+              <button key={i} type="button" className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '4px 8px' }}
+                onClick={() => downloadFile(`/upload/${encodeURIComponent(f)}`, originalFilename(f)).catch(() => {})}>
                 <Paperclip size={11} /> {originalFilename(f)}
-              </a>
+              </button>
             ))}
           </p>
         )}

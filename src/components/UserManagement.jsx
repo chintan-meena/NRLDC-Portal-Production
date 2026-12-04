@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { getUsers, toggleUserLock, registerUser, updateUserAdmin, resetUserPasswordAdmin, toggleUserBypass2FA, getRegistrations, processRegistration, getPasswordResets, processPasswordReset } from '../services/db';
-import { DEFAULT_PASSWORD, RULES as PASSWORD_RULES, validatePassword } from '../utils/password';
+import { RULES as PASSWORD_RULES, validatePassword } from '../utils/password';
 import { defaultUsernameFor } from '../utils/usernames';
 import { REGIONS, isNational } from '../utils/regions';
 
 const ADMIN_ROLES = ['ADMIN', 'SUPERADMIN'];
 import ConfirmDialog from './ConfirmDialog';
+import PasswordInput from './PasswordInput';
 import WbesRegistry from './WbesRegistry';
 import { Banner, EmptyState, SkeletonRows } from './Feedback';
 import { categoryLabel, categoryShort } from '../utils/categories';
@@ -50,7 +51,9 @@ export default function UserManagement({ currentUser }) {
   const [email2, setEmail2] = useState('');
   const [email3, setEmail3] = useState('');
   const [mobile, setMobile] = useState('');
-  const [password, setPassword] = useState(DEFAULT_PASSWORD);
+  // Typed by the admin; there is no default. Bumping the key empties the box.
+  const [password, setPassword] = useState('');
+  const [passwordKey, setPasswordKey] = useState(0);
   const [energyCategory, setEnergyCategory] = useState('ISGS');
   const [wbesAcronym, setWbesAcronym] = useState('');
   const [bypass2FA, setBypass2FA] = useState(false);
@@ -258,23 +261,23 @@ export default function UserManagement({ currentUser }) {
   };
 
   /**
-   * Approve a password reset. The account goes back to the known default
-   * password and any lockout is cleared — a user who has been asking for a
-   * reset has usually locked themselves out trying.
+   * Approve a password reset. The admin types a temporary password, any
+   * lockout is cleared — a user who has been asking for a reset has usually
+   * locked themselves out trying — and the user must replace it at sign-in.
    */
   const handleApproveReset = (reset) => {
     askConfirm({
       title: 'Reset this password',
-      message: `Set the password for "${reset.username}" back to "${DEFAULT_PASSWORD}"?\n\n`
+      message: `Set a temporary password for "${reset.username}"?\n\n`
         + `${reset.name || 'Account'}${reset.email ? ' · ' + reset.email : ''}\n\n`
-        + (reset.locked ? 'The account is locked; approving also unlocks it.\n\n' : '')
-        + 'Tell them to change it as soon as they are signed in.',
+        + (reset.locked ? 'The account is locked; approving also unlocks it.' : ''),
       confirmLabel: 'Reset password',
       tone: 'danger',
-      action: async () => {
-        const res = await processPasswordReset(reset.id, 'Approved');
+      passwordFor: reset.username,
+      action: async (temporaryPassword) => {
+        const res = await processPasswordReset(reset.id, 'Approved', '', temporaryPassword);
         await loadData();
-        notify('warn', res.message + (res.emailed ? ' They have been emailed.' : ' (Could not send the notification email — tell them another way.)'));
+        notify('warn', res.message + (res.emailed ? ' They have been emailed that it was reset (the email does not contain the password).' : ' (Could not send the notification email.)'));
       },
     });
   };
@@ -307,11 +310,12 @@ export default function UserManagement({ currentUser }) {
   const handleResetPassword = (usernameToReset) => {
     askConfirm({
       title: 'Reset password',
-      message: `Reset the password for "${usernameToReset}" to the default "${DEFAULT_PASSWORD}"?\n\nThe user should change it after signing in.`,
+      message: `Set a temporary password for "${usernameToReset}"?\n\nTheir current sessions and trusted browsers are signed out.`,
       confirmLabel: 'Reset password',
       tone: 'warn',
-      action: async () => {
-        const res = await resetUserPasswordAdmin(usernameToReset);
+      passwordFor: usernameToReset,
+      action: async (temporaryPassword) => {
+        const res = await resetUserPasswordAdmin(usernameToReset, temporaryPassword);
         await loadData();
         notify('success', res.message || 'Password reset successfully.');
       },
@@ -341,7 +345,11 @@ export default function UserManagement({ currentUser }) {
       return;
     }
 
-    const passwordError = validatePassword(password || DEFAULT_PASSWORD);
+    if (!password) {
+      setFormError('Type an initial password. Give it to the user yourself; they will choose their own at first sign-in.');
+      return;
+    }
+    const passwordError = validatePassword(password, username.trim());
     if (passwordError) {
       setFormError(passwordError);
       return;
@@ -356,7 +364,7 @@ export default function UserManagement({ currentUser }) {
         email2: email2.trim() || null,
         email3: email3.trim() || null,
         mobile: mobile.trim() || null,
-        password: password || DEFAULT_PASSWORD,
+        password,
         energy_category: energyCategory === 'QCA' ? 'RE' : energyCategory,
         wbes_acronym: wbesAcronym.trim().toUpperCase(),
         region: newUserRegion,
@@ -366,7 +374,7 @@ export default function UserManagement({ currentUser }) {
       });
       setFormSuccess(`User "${username}" registered successfully!`);
       setName(''); setUsername(''); setEmail(''); setEmail2(''); setEmail3(''); setMobile(''); setBypass2FA(false); setCanUploadCycleData(false);
-      setPassword(DEFAULT_PASSWORD); setEnergyCategory('ISGS'); setWbesAcronym(''); setQcaName('');
+      setPassword(''); setPasswordKey(k => k + 1); setEnergyCategory('ISGS'); setWbesAcronym(''); setQcaName('');
       await loadData();
     } catch (err) {
       setFormError(err.message || 'Failed to register user.');
@@ -785,7 +793,7 @@ export default function UserManagement({ currentUser }) {
       )}
 
       {/* ── Password reset requests ─────────────────────────────────────────
-          Users who cannot receive the emailed temporary password ask here.
+          Users who cannot use the emailed reset code ask here.
           Approving is a manual reset to the known default — deliberately a
           decision the admin makes, not something the portal does on its own. */}
       {passwordResets.length > 0 && (
@@ -800,8 +808,8 @@ export default function UserManagement({ currentUser }) {
                 )}
               </h3>
               <p style={{ color: 'var(--text-secondary)', fontSize: '0.78rem', marginTop: '4px' }}>
-                Approving sets the account back to <strong className="mono">{DEFAULT_PASSWORD}</strong> and
-                clears any lockout. Confirm who is asking before you approve.
+                Approving sets a temporary password you type and clears any lockout. Confirm who is
+                asking before you approve, and give them the password yourself — it is never emailed.
               </p>
             </div>
             {passwordResets.length > pendingResets.length && (
@@ -955,7 +963,11 @@ export default function UserManagement({ currentUser }) {
 
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label htmlFor="um-initial-password">Initial Password</label>
-                <input id="um-initial-password" type="text" className="form-control" placeholder={DEFAULT_PASSWORD} value={password} onChange={(e) => setPassword(e.target.value)} />
+                <PasswordInput key={passwordKey} id="um-initial-password" className="form-control"
+                  placeholder="Type a temporary password" onChange={setPassword} required />
+                <span className="settings-field-hint">
+                  Give it to the user yourself. They must choose their own at first sign-in.
+                </span>
                 {password && validatePassword(password) && (
                   <ul className="password-rules">
                     {PASSWORD_RULES.map(rule => {
@@ -1214,7 +1226,7 @@ export default function UserManagement({ currentUser }) {
                     className="lock-icon-btn"
                     style={{ color: 'var(--warn-strong)' }}
                     onClick={() => handleResetPassword(user.username)}
-                    title="Reset Password to Default"
+                    title="Set a temporary password"
                   >
                     <Key size={16} />
                   </button>
@@ -1301,7 +1313,7 @@ export default function UserManagement({ currentUser }) {
 
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label htmlFor="um-override-password-leave-blank-to-keep-current">Override Password (leave blank to keep current)</label>
-                <input id="um-override-password-leave-blank-to-keep-current" type="password" className="form-control" placeholder="Enter new custom password" value={editPassword} onChange={(e) => setEditPassword(e.target.value)} />
+                <PasswordInput key={editingUser.username} id="um-override-password-leave-blank-to-keep-current" className="form-control" placeholder="Enter new custom password" onChange={setEditPassword} />
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', margin: '8px 0' }}>

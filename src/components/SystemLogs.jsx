@@ -13,9 +13,11 @@ export default function SystemLogs() {
   const logsEndRef = useRef(null);
   const { notice, notify, clearNotice, askConfirm, confirmProps } = useFeedback();
 
-  const fetchLogs = async () => {
+  // `background` for the automatic refresh, so a log tab left open does not
+  // keep the session alive past its inactivity limit.
+  const fetchLogs = async (background = false) => {
     try {
-      const data = await getLogs();
+      const data = await getLogs({ background });
       setLogs(Array.isArray(data) ? data : []);
       setPollError('');
     } catch (err) {
@@ -34,7 +36,7 @@ export default function SystemLogs() {
     const start = () => {
       if (interval) return;
       fetchLogs();
-      interval = setInterval(fetchLogs, 3000);
+      interval = setInterval(() => fetchLogs(true), 3000);
     };
     const stop = () => {
       if (!interval) return;

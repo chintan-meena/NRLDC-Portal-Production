@@ -2,23 +2,33 @@
  * routes/users.js — User management endpoints
  * GET    /api/users                  → list all users
  * POST   /api/users                  → register new user
- * PATCH  /api/users/:username/lock   → toggle lock
- * PATCH  /api/users/:username/profile → update profile details (name, email, email2, email3, mobile) OR password
- * PATCH  /api/users/:username/landing → update preferred landing
+ * POST   /api/users/:username/lock   → toggle lock
+ * POST   /api/users/:username/profile → update profile details (name, email, email2, email3, mobile) OR password
+ * POST   /api/users/:username/landing → update preferred landing
  * POST   /api/users/wbes-entities        → register one WBES acronym (regional)
  * POST   /api/users/wbes-entities/batch  → register up to 10 typed/pasted at once
  * POST   /api/users/wbes-entities/bulk   → register many from an .xlsx (national)
- * DELETE /api/users/wbes-entities/:acronym       → remove one nothing references
- * PATCH  /api/users/wbes-entities/:acronym/block → freeze/unfreeze one in use
- * POST   /api/users/:username/reset-password → Admin reset password to the default
+ * POST   /api/users/wbes-entities/:acronym/delete → remove one nothing references
+ * POST   /api/users/wbes-entities/:acronym/block  → freeze/unfreeze one in use
+ * POST   /api/users/wbes-entities/:acronym/update → correct its type or details
+ * POST   /api/users/:username/reset-password → Admin sets a temporary password they type
  * GET    /api/users/registrations    → self-service registrations awaiting a decision
- * PATCH  /api/users/registrations/:id/process → approve (optionally with corrections) or reject
+ * POST   /api/users/registrations/:id/process → approve (optionally with corrections) or reject
  * GET    /api/users/password-resets  → password reset requests awaiting a decision
- * PATCH  /api/users/password-resets/:id/process → approve or reject a reset
+ * POST   /api/users/password-resets/:id/process → approve or reject a reset
+ *
+ * Only GET, HEAD and POST reach the API (see index.js), so every change is a
+ * POST to a path that names the action.
  */
 
 const express = require('express');
 const router = express.Router();
+
+// Ids in the path are numbers. Anything else is answered as "not found" here,
+// rather than reaching the database and coming back as a 500.
+router.param('id', (req, res, next, value) => (
+  /^\d{1,9}$/.test(String(value)) ? next() : res.status(404).json({ error: 'That record does not exist.' })
+));
 const bcrypt = require('bcryptjs');
 const pool = require('../db');
 const { logEvent } = require('../utils/log');
@@ -30,9 +40,9 @@ const {
 } = require('../middleware/region');
 const { regionExists } = require('../utils/regionRegistry');
 const { previousDayString } = require('../utils/dates');
-const { DEFAULT_PASSWORD, validatePassword } = require('../utils/password');
+const { validatePassword } = require('../utils/password');
 const { usernameForRegion } = require('../utils/usernames');
-const { getBoolean } = require('../utils/settings');
+const { getBoolean, getNumber } = require('../utils/settings');
 const { findTransferConflicts, transferConflictMessage } = require('../utils/transferConflicts');
 const { FILING_CATEGORIES } = require('../utils/trade');
 const {
@@ -41,6 +51,10 @@ const {
 } = require('../utils/wbesTypes');
 const { sendMail } = require('../utils/mailer');
 const { forgetDevices, listDevices } = require('../auth/devices');
+const { unsealPasswords } = require('../auth/sealing');
+const { endUserSessions } = require('../auth/sessions');
+const { reuseError, rememberCurrentPassword } = require('../utils/passwordHistory');
+const { disposableEmailError } = require('../utils/disposableEmail');
 const path = require('path');
 const fs = require('fs');
 const ExcelJS = require('exceljs');
@@ -241,6 +255,10 @@ function validateQcaCategory(role, energy_category, qca_name) {
 async function checkUniqueness(username, emails, mobile, wbes_acronym) {
   const errors = [];
 
+  // Throwaway addresses receive login codes no better than no address at all.
+  const disposable = disposableEmailError(...emails);
+  if (disposable) errors.push(disposable);
+
   // Check emails
   if (emails.length > 0) {
     const placeholders = emails.map((_, i) => `$${i + 2}`).join(', ');
@@ -307,7 +325,7 @@ router.get('/', requireAdmin, async (req, res) => {
 });
 
 // POST /api/users — Register new user (admin only)
-router.post('/', requireAdmin, async (req, res) => {
+router.post('/', requireAdmin, unsealPasswords('password'), async (req, res) => {
   const { username, name, role, email, email2, email3, mobile, password, energy_category, bypass_2fa, can_upload_cycle_data, wbes_acronym, qca_name } = req.body;
 
   if (!username || !name || !email || !role || !wbes_acronym) {
@@ -350,8 +368,13 @@ router.post('/', requireAdmin, async (req, res) => {
     return res.status(400).json({ error: qcaError });
   }
 
-  const rawPassword = password || DEFAULT_PASSWORD;
-  const passwordError = validatePassword(rawPassword);
+  // There is no default: the administrator types the initial password and
+  // gives it to the user, who must replace it at first sign-in.
+  if (!password) {
+    return res.status(400).json({ error: 'Type an initial password for this account.' });
+  }
+  const rawPassword = password;
+  const passwordError = validatePassword(rawPassword, namespacedUsername);
   if (passwordError) {
     return res.status(400).json({ error: passwordError });
   }
@@ -366,8 +389,9 @@ router.post('/', requireAdmin, async (req, res) => {
   try {
     const hash = await bcrypt.hash(rawPassword, HASH_ROUNDS);
     const result = await pool.query(
-      `INSERT INTO users (username, name, role, region, email, email2, email3, mobile, password_hash, energy_category, locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym, qca_name)
-       VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, FALSE, 0, $10, $11, $12, $13)
+      // An admin chose this password, so the user must replace it at first sign-in.
+      `INSERT INTO users (username, name, role, region, email, email2, email3, mobile, password_hash, energy_category, locked, failed_attempts, bypass_2fa, can_upload_cycle_data, wbes_acronym, qca_name, must_change_password)
+       VALUES ($1, $2, $3, $14, $4, $5, $6, $7, $8, $9, FALSE, 0, $10, $11, $12, $13, TRUE)
        RETURNING id, username, name, role, region, email, email2, email3, mobile, energy_category, locked, bypass_2fa, can_upload_cycle_data, wbes_acronym, qca_name`,
       [
         namespacedUsername,
@@ -409,10 +433,10 @@ router.post('/', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/users/:username/bypass-2fa — Toggle OTP exemption for one account
+// POST /api/users/:username/bypass-2fa — Toggle OTP exemption for one account
 // The operational escape hatch: when a user cannot receive their code, an admin
 // can let that one account in without waiting on anybody else.
-router.patch('/:username/bypass-2fa', requireAdmin, requireSameRegion(), async (req, res) => {
+router.post('/:username/bypass-2fa', requireAdmin, requireSameRegion(), async (req, res) => {
   const { username } = req.params;
   try {
     const current = await pool.query('SELECT bypass_2fa FROM users WHERE LOWER(username) = LOWER($1)', [username]);
@@ -430,8 +454,8 @@ router.patch('/:username/bypass-2fa', requireAdmin, requireSameRegion(), async (
   }
 });
 
-// PATCH /api/users/:username/lock — Toggle lock
-router.patch('/:username/lock', requireAdmin, requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/lock — Toggle lock
+router.post('/:username/lock', requireAdmin, requireSameRegion(), async (req, res) => {
   const { username } = req.params;
   try {
     const current = await pool.query('SELECT locked FROM users WHERE LOWER(username) = LOWER($1)', [username]);
@@ -452,32 +476,47 @@ router.patch('/:username/lock', requireAdmin, requireSameRegion(), async (req, r
   }
 });
 
-// POST /api/users/:username/reset-password — Admin reset password to the default
-router.post('/:username/reset-password', requireAdmin, requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/reset-password — Admin sets a temporary password
+//
+// The administrator types it (it arrives sealed) and passes it on to the user
+// themselves; it is never emailed or echoed back. The user must replace it at
+// their next sign-in.
+router.post('/:username/reset-password', requireAdmin, requireSameRegion(), unsealPasswords('password'), async (req, res) => {
   const { username } = req.params;
+  const { password } = req.body || {};
+  if (!password) {
+    return res.status(400).json({ error: 'Type the temporary password to give this user.' });
+  }
+  const passwordError = validatePassword(password, username);
+  if (passwordError) return res.status(400).json({ error: passwordError });
   try {
-    const hash = await bcrypt.hash(DEFAULT_PASSWORD, HASH_ROUNDS);
+    const hash = await bcrypt.hash(password, HASH_ROUNDS);
+    await rememberCurrentPassword(username);
     const result = await pool.query(
-      'UPDATE users SET password_hash = $1 WHERE LOWER(username) = LOWER($2) RETURNING id',
+      'UPDATE users SET password_hash = $1, must_change_password = TRUE WHERE LOWER(username) = LOWER($2) RETURNING id',
       [hash, username]
     );
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'User not found.' });
     }
+    await endUserSessions(username, 'password changed');
     // A reset must also cut off browsers that were trusted to skip the OTP,
     // or whoever the reset is protecting against keeps a way straight in.
     const dropped = await forgetDevices(username);
-    await logEvent('info', `Admin "${req.auth.username}" reset the password for user "${username}" to the system default.`
+    await logEvent('info', `Admin "${req.auth.username}" set a temporary password for user "${username}".`
       + (dropped ? ` ${dropped} trusted device(s) were signed out.` : ''));
-    res.json({ success: true, message: `Password for "${username}" reset to the default successfully.`, defaultPassword: DEFAULT_PASSWORD });
+    res.json({
+      success: true,
+      message: `Temporary password set for "${username}". Give it to them yourself; they will be asked to choose their own when they sign in.`,
+    });
   } catch (err) {
     console.error('[USERS RESET PASSWORD]', err);
     res.status(500).json({ error: 'Failed to reset password.' });
   }
 });
 
-// PATCH /api/users/:username/profile — Update profile contact details OR update password
-router.patch('/:username/profile', requireSelfOrAdmin('username'), requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/profile — Update profile contact details OR update password
+router.post('/:username/profile', requireSelfOrAdmin('username'), requireSameRegion(), unsealPasswords('password', 'currentPassword'), async (req, res) => {
   const { username } = req.params;
   const { name, email, email2, email3, mobile, password, currentPassword } = req.body;
 
@@ -506,6 +545,23 @@ router.patch('/:username/profile', requireSelfOrAdmin('username'), requireSameRe
 
         const matches = await bcrypt.compare(currentPassword, currentRes.rows[0].password_hash);
         if (!matches) {
+          // Guessing the current password from a hijacked session is guessing a
+          // password, so it counts toward the same lockout as a failed sign-in.
+          const lockoutAttempts = await getNumber('lockoutAttempts', req.auth.region, 3);
+          const failed = await pool.query(
+            // A failed-attempt lock carries locked_at, so it lifts by itself
+            // after the region's cooldown (auth/lockout.js), as at sign-in.
+            `UPDATE users SET failed_attempts = failed_attempts + 1,
+                              locked = (failed_attempts + 1 >= $2),
+                              locked_at = CASE WHEN failed_attempts + 1 >= $2 THEN NOW() ELSE locked_at END
+              WHERE LOWER(username) = LOWER($1) RETURNING locked`,
+            [username, lockoutAttempts]
+          );
+          if (failed.rows[0]?.locked) {
+            await endUserSessions(username, 'locked');
+            await logEvent('error', `User "${username}" locked after repeated wrong current passwords on the password-change form.`);
+            return res.status(401).json({ error: 'Too many incorrect attempts. Your account is temporarily locked. Please try again later or contact the Admin.' });
+          }
           await logEvent('warn', `Password change REJECTED for "${username}": current password incorrect.`);
           return res.status(403).json({ error: 'Your current password is incorrect.' });
         }
@@ -515,20 +571,30 @@ router.patch('/:username/profile', requireSelfOrAdmin('username'), requireSameRe
         }
       }
 
-      const policyError = validatePassword(password);
+      const policyError = validatePassword(password, username);
       if (policyError) {
         return res.status(400).json({ error: policyError });
       }
+      if (isSelfChange) {
+        const reused = await reuseError(username, password);
+        if (reused) return res.status(400).json({ error: reused });
+      }
 
       const hash = await bcrypt.hash(password, HASH_ROUNDS);
+      await rememberCurrentPassword(username);
+      // A password the user chose clears the forced change; one an admin chose
+      // sets it.
       const updated = await pool.query(
-        'UPDATE users SET password_hash = $1 WHERE LOWER(username) = LOWER($2) RETURNING username',
-        [hash, username]
+        `UPDATE users SET password_hash = $1, must_change_password = $3, failed_attempts = 0
+          WHERE LOWER(username) = LOWER($2) RETURNING username`,
+        [hash, username, !isSelfChange]
       );
       if (updated.rows.length === 0) {
         return res.status(404).json({ error: 'User not found.' });
       }
 
+      // Every other session ends: the caller's own survives a self-change.
+      await endUserSessions(username, 'password changed', isSelfChange ? req.token.jti : null);
       const dropped = await forgetDevices(username);
       await logEvent('info', (isSelfChange
         ? `User "${username}" changed their own password.`
@@ -591,8 +657,8 @@ router.patch('/:username/profile', requireSelfOrAdmin('username'), requireSameRe
   }
 });
 
-// PATCH /api/users/:username/landing — Update preferred landing
-router.patch('/:username/landing', requireSelfOrAdmin('username'), requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/landing — Update preferred landing
+router.post('/:username/landing', requireSelfOrAdmin('username'), requireSameRegion(), async (req, res) => {
   const { username } = req.params;
   const { preferredLanding } = req.body;
 
@@ -606,8 +672,8 @@ router.patch('/:username/landing', requireSelfOrAdmin('username'), requireSameRe
   }
 });
 
-// PATCH /api/users/:username — Admin update user details (with custom password option)
-router.patch('/:username', requireAdmin, requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/update — Admin update user details (with custom password option)
+router.post('/:username/update', requireAdmin, requireSameRegion(), unsealPasswords('password'), async (req, res) => {
   const { username } = req.params;
   const { name, email, email2, email3, mobile, role, energy_category, bypass_2fa, can_upload_cycle_data, wbes_acronym, password, qca_name } = req.body;
 
@@ -704,13 +770,16 @@ router.patch('/:username', requireAdmin, requireSameRegion(), async (req, res) =
       values.push(qca_name && qca_name.trim() ? qca_name.trim() : null);
     }
     if (password && password.trim() !== '') {
-      const passwordError = validatePassword(password);
+      const passwordError = validatePassword(password, username);
       if (passwordError) {
         return res.status(400).json({ error: passwordError });
       }
       const hash = await bcrypt.hash(password, HASH_ROUNDS);
+      await rememberCurrentPassword(username);
       updates.push(`password_hash = $${idx++}`);
       values.push(hash);
+      // The admin chose it, so the user replaces it at their next sign-in.
+      updates.push('must_change_password = TRUE');
     }
 
     if (updates.length === 0) {
@@ -742,6 +811,7 @@ router.patch('/:username', requireAdmin, requireSameRegion(), async (req, res) =
     const changedFields = realChanges.length ? realChanges.join('; ') : 'no field values changed';
     let deviceNote = '';
     if (password && password.trim() !== '') {
+      await endUserSessions(username, 'password changed');
       const dropped = await forgetDevices(username);
       deviceNote = dropped ? ` ${dropped} trusted device(s) were signed out.` : '';
     }
@@ -1130,7 +1200,7 @@ router.post('/wbes-entities/bulk', requireSuperAdmin, handleSheetUploadErrors(sh
   } catch (err) {
     cleanup();
     console.error('[WBES BULK]', err);
-    res.status(500).json({ error: 'Failed to process the WBES upload: ' + err.message });
+    res.status(500).json({ error: 'Failed to process the WBES upload. Check that the file is a valid .xlsx workbook.' });
   }
 });
 
@@ -1279,12 +1349,12 @@ async function loadWbesForAdmin(req, res) {
   return entity;
 }
 
-// DELETE /api/users/wbes-entities/:acronym — remove an acronym nothing uses.
+// POST /api/users/wbes-entities/:acronym/delete — remove an acronym nothing uses.
 //
 // Deletion is for an acronym entered by mistake. One that is genuinely in use is
 // refused and blocked instead: see wbesReferences above for what "in use" costs
 // if it is ignored.
-router.delete('/wbes-entities/:acronym', requireAdmin, async (req, res) => {
+router.post('/wbes-entities/:acronym/delete', requireAdmin, async (req, res) => {
   try {
     const entity = await loadWbesForAdmin(req, res);
     if (!entity) return;
@@ -1309,7 +1379,7 @@ router.delete('/wbes-entities/:acronym', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/users/wbes-entities/:acronym/block — freeze or unfreeze an acronym.
+// POST /api/users/wbes-entities/:acronym/block — freeze or unfreeze an acronym.
 //
 // A blocked acronym is frozen completely: it disappears from the sign-up lookup,
 // the assignment picker and the trade directory, and whoever already holds it
@@ -1317,7 +1387,7 @@ router.delete('/wbes-entities/:acronym', requireAdmin, async (req, res) => {
 // discrepancies still name it, which is why blocking is the safe answer for an
 // acronym that cannot be deleted. Reversible; see the enforcement points marked
 // "blocked" across this file, routes/auth.js and routes/discrepancies.js.
-router.patch('/wbes-entities/:acronym/block', requireAdmin, async (req, res) => {
+router.post('/wbes-entities/:acronym/block', requireAdmin, async (req, res) => {
   const blocked = req.body.blocked === true || req.body.blocked === 'true';
   const reason = String(req.body.reason || '').trim();
 
@@ -1346,13 +1416,13 @@ router.patch('/wbes-entities/:acronym/block', requireAdmin, async (req, res) => 
   }
 });
 
-// PATCH /api/users/wbes-entities/:acronym — correct a mis-imported classification.
+// POST /api/users/wbes-entities/:acronym/update — correct a mis-imported classification.
 //
 // The type comes from the national upload, which now and then has a row wrong.
 // The RLDC that owns the acronym (or the national account) fixes it here.
 // Changing the Utility Type re-derives the working energy_category in one edit,
 // so the sign-up gate and the filing rules stay consistent with the correction.
-router.patch('/wbes-entities/:acronym', requireAdmin, async (req, res) => {
+router.post('/wbes-entities/:acronym/update', requireAdmin, async (req, res) => {
   const { utility_type, generator_type, generator_subtype, from_date, date_of_commissioning, name } = req.body || {};
 
   if (utility_type !== undefined && utility_type !== null && utility_type !== ''
@@ -1409,7 +1479,13 @@ router.get('/qca-status', requireAdmin, async (req, res) => {
   try {
     // The page can be switched off per region in System Parameters; when off the
     // tab is hidden and this endpoint refuses too. Defaults to on when absent.
-    const enabled = await getBoolean('feature_qca_status', req.auth?.region, true);
+    // The switch is per region. A national account belongs to none and reads
+    // every region, so one region's switch does not close the screen for it —
+    // falling back to the default region's switch showed it a tab that only
+    // ever answered "switched off".
+    const enabled = req.auth?.region
+      ? await getBoolean('feature_qca_status', req.auth.region, true)
+      : true;
     if (!enabled) {
       return res.status(403).json({ error: 'The QCA Status page is currently switched off by the administrator.' });
     }
@@ -1717,8 +1793,8 @@ router.post('/transfer-requests', async (req, res) => {
   }
 });
 
-// PATCH /api/users/transfer-requests/:id/process — Process transfer request approval
-router.patch('/transfer-requests/:id/process', requireAdmin, async (req, res) => {
+// POST /api/users/transfer-requests/:id/process — Process transfer request approval
+router.post('/transfer-requests/:id/process', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { status } = req.body;
 
@@ -1807,8 +1883,8 @@ router.patch('/transfer-requests/:id/process', requireAdmin, async (req, res) =>
   }
 });
 
-// PATCH /api/users/assignments/:id — Modify historical effective date
-router.patch('/assignments/:id', requireAdmin, async (req, res) => {
+// POST /api/users/assignments/:id/update — Modify historical effective date
+router.post('/assignments/:id/update', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { from_date, to_date } = req.body;
   try {
@@ -1946,7 +2022,7 @@ router.get('/registrations', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/users/registrations/:id/process — approve or reject
+// POST /api/users/registrations/:id/process — approve or reject
 //
 // An administrator may correct the submitted details at the moment of approval
 // — a plant that picked RE when it is really ISGS, or fat-fingered its WBES
@@ -1962,7 +2038,7 @@ const REGISTRATION_EDITABLE = [
   'username', 'name', 'email', 'mobile', 'role', 'energy_category', 'wbes_acronym', 'qca_name',
 ];
 
-router.patch('/registrations/:id/process', requireAdmin, async (req, res) => {
+router.post('/registrations/:id/process', requireAdmin, async (req, res) => {
   const { id } = req.params;
   const { status, note, edits } = req.body || {};
 
@@ -2023,6 +2099,10 @@ router.patch('/registrations/:id/process', requireAdmin, async (req, res) => {
         if (!final[field] || !String(final[field]).trim()) {
           return { status: 400, body: { error: `${field.replace(/_/g, ' ')} cannot be blank.` } };
         }
+      }
+      const emailError = disposableEmailError(final.email);
+      if (emailError) {
+        return { status: 400, body: { error: emailError } };
       }
       if (!['USER', 'QCA'].includes(final.role)) {
         return { status: 400, body: { error: 'Role must be USER or QCA.' } };
@@ -2163,7 +2243,7 @@ router.patch('/registrations/:id/process', requireAdmin, async (req, res) => {
 // ─── Password reset queue (admin only) ──────────────────────────────────────
 //
 // Users who cannot receive the emailed temporary password ask here instead;
-// approving puts the account back to the known default password and clears any
+// approving sets a temporary password the admin types, and clears any
 // lockout, so the admin never has to wait on mail or on anyone else.
 
 // GET /api/users/password-resets?status=Pending
@@ -2199,14 +2279,16 @@ router.get('/password-resets', requireAdmin, async (req, res) => {
   }
 });
 
-// PATCH /api/users/password-resets/:id/process — approve or reject
+// POST /api/users/password-resets/:id/process — approve or reject
 //
-// Approving sets the account back to the default password and unlocks it: a
-// user asking for a reset has usually locked themselves out trying, and
-// resetting the password while leaving the lock on would not let them in.
-router.patch('/password-resets/:id/process', requireAdmin, async (req, res) => {
+// Approving sets a temporary password the administrator types and unlocks the
+// account: a user asking for a reset has usually locked themselves out trying,
+// and resetting the password while leaving the lock on would not let them in.
+// The temporary password is never emailed — the administrator passes it on
+// themselves — and the user must replace it at their next sign-in.
+router.post('/password-resets/:id/process', requireAdmin, unsealPasswords('password'), async (req, res) => {
   const { id } = req.params;
-  const { status, note } = req.body || {};
+  const { status, note, password } = req.body || {};
 
   if (!/^\d+$/.test(String(id))) {
     return res.status(404).json({ error: 'That password reset request does not exist.' });
@@ -2217,6 +2299,9 @@ router.patch('/password-resets/:id/process', requireAdmin, async (req, res) => {
   }
   if (status === 'Rejected' && (!note || !note.trim())) {
     return res.status(400).json({ error: 'Give a reason for the rejection so the user knows why.' });
+  }
+  if (status === 'Approved' && !password) {
+    return res.status(400).json({ error: 'Type the temporary password to give this user.' });
   }
 
   try {
@@ -2244,10 +2329,18 @@ router.patch('/password-resets/:id/process', requireAdmin, async (req, res) => {
       }
 
       if (status === 'Approved') {
-        const hash = await bcrypt.hash(DEFAULT_PASSWORD, HASH_ROUNDS);
+        const passwordError = validatePassword(password, reset.username);
+        if (passwordError) return { status: 400, body: { error: passwordError } };
+        const hash = await bcrypt.hash(password, HASH_ROUNDS);
+        await rememberCurrentPassword(reset.username, client);
         await client.query(
-          'UPDATE users SET password_hash = $1, failed_attempts = 0, locked = FALSE WHERE LOWER(username) = LOWER($2)',
+          `UPDATE users SET password_hash = $1, failed_attempts = 0, locked = FALSE, locked_at = NULL, must_change_password = TRUE
+            WHERE LOWER(username) = LOWER($2)`,
           [hash, reset.username]
+        );
+        await client.query(
+          `UPDATE sessions SET ended_at = NOW(), ended_reason = 'password changed'
+            WHERE LOWER(username) = LOWER($1) AND ended_at IS NULL`, [reset.username]
         );
         // Trusted browsers must not survive a reset — see auth/devices.js.
         await client.query(
@@ -2272,12 +2365,13 @@ router.patch('/password-resets/:id/process', requireAdmin, async (req, res) => {
     const { user, decision } = outcome;
     await logEvent(decision === 'Approved' ? 'warn' : 'info',
       `Admin "${req.auth.username}" ${decision.toUpperCase()} the password reset request #${id} for "${user.username}".`
-      + (decision === 'Approved' ? ' Password set to the system default and the account unlocked.' : ''));
+      + (decision === 'Approved' ? ' A temporary password was set and the account unlocked.' : ''));
 
     const mail = decision === 'Approved'
       ? {
           subject: 'NRLDC Portal — your password has been reset',
-          text: `Hello ${user.name},\n\nAn NRLDC administrator has reset your portal password.\n\nUsername: ${user.username}\nTemporary password: ${DEFAULT_PASSWORD}\n\nPlease sign in and change it immediately from Profile Settings.\n\nNRLDC Team`,
+          // The password itself is never put in an email.
+          text: `Hello ${user.name},\n\nAn NRLDC administrator has reset your portal password for ${user.username}.\n\nThe administrator will give you the temporary password directly. When you sign in with it you will be asked to choose your own.\n\nIf you did not ask for this, contact the NRLDC administrator.\n\nNRLDC Team`,
         }
       : {
           subject: 'NRLDC Portal — password reset request declined',
@@ -2288,7 +2382,7 @@ router.patch('/password-resets/:id/process', requireAdmin, async (req, res) => {
     res.json({
       success: true,
       message: decision === 'Approved'
-        ? `Password for "${user.username}" reset to "${DEFAULT_PASSWORD}" and the account unlocked. Tell them to change it after signing in.`
+        ? `Temporary password set for "${user.username}" and the account unlocked. Give it to them yourself — it is not emailed. They will choose their own when they sign in.`
         : `Password reset request for "${user.username}" was declined.`,
       emailed: sent.sent,
     });
@@ -2315,8 +2409,8 @@ router.get('/:username/devices', requireSelfOrAdmin('username'), requireSameRegi
   }
 });
 
-// DELETE /api/users/:username/devices — stop trusting every browser
-router.delete('/:username/devices', requireSelfOrAdmin('username'), requireSameRegion(), async (req, res) => {
+// POST /api/users/:username/devices/revoke — stop trusting every browser
+router.post('/:username/devices/revoke', requireSelfOrAdmin('username'), requireSameRegion(), async (req, res) => {
   const { username } = req.params;
   try {
     const dropped = await forgetDevices(username);

@@ -275,6 +275,82 @@ CREATE TABLE IF NOT EXISTS revoked_tokens (
   revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- The key pair passwords are sealed with in the browser (see auth/sealing.js).
+-- TLS already protects them in transit, but the security audit asked that a
+-- password never appear in a request body as typed. One row, shared by every
+-- process behind the load balancer: a key generated per process would only
+-- decrypt the passwords sent to that one process.
+CREATE TABLE IF NOT EXISTS auth_keys (
+  id SMALLINT PRIMARY KEY CHECK (id = 1),
+  public_key TEXT NOT NULL,
+  private_key TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Single-use challenges sealed in with each password, so a captured request
+-- cannot be replayed. Only the hash is kept, as with OTPs.
+CREATE TABLE IF NOT EXISTS auth_challenges (
+  nonce_hash VARCHAR(64) PRIMARY KEY,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- Hit counters for the sign-in rate limiter. These lived in process memory,
+-- which behind a load balancer meant each node kept its own count and an
+-- attacker got every node's allowance in turn. In the database they are shared.
+CREATE TABLE IF NOT EXISTS rate_limit_hits (
+  key VARCHAR(200) PRIMARY KEY,
+  hits INTEGER NOT NULL DEFAULT 0,
+  reset_at TIMESTAMPTZ NOT NULL
+);
+
+-- Signed-in sessions. The session token (an HttpOnly cookie) names one of
+-- these, so the server can end a session on logout, after a period of
+-- inactivity, or when the same user signs in elsewhere — none of which a
+-- self-contained token can do on its own. Only the hash of the id is stored.
+CREATE TABLE IF NOT EXISTS sessions (
+  sid_hash VARCHAR(64) PRIMARY KEY,
+  username VARCHAR(100) NOT NULL REFERENCES users(username) ON UPDATE CASCADE ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  ended_at TIMESTAMPTZ,
+  ended_reason VARCHAR(40),
+  client VARCHAR(200) NOT NULL DEFAULT ''
+);
+
+-- Previous password hashes, so a password change cannot simply go back to one
+-- used recently. Only bcrypt hashes, as in users.password_hash.
+CREATE TABLE IF NOT EXISTS password_history (
+  id SERIAL PRIMARY KEY,
+  username VARCHAR(100) NOT NULL REFERENCES users(username) ON UPDATE CASCADE ON DELETE CASCADE,
+  password_hash VARCHAR(255) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- CAPTCHA challenges awaiting use (see auth/captcha.js). Single use and
+-- short-lived; only hashes of the answer and of the proof of work are kept.
+CREATE TABLE IF NOT EXISTS captchas (
+  id_hash VARCHAR(64) PRIMARY KEY,
+  answer_hash VARCHAR(64) NOT NULL,
+  pow_salt VARCHAR(32),
+  pow_hash VARCHAR(64),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+-- Added with the proof of work, for a database that already has the table.
+ALTER TABLE captchas ADD COLUMN IF NOT EXISTS pow_salt VARCHAR(32);
+ALTER TABLE captchas ADD COLUMN IF NOT EXISTS pow_hash VARCHAR(64);
+
+-- Failed sign-ins per username, including usernames that do not exist, so
+-- guessing against one account is cut off whatever address it comes from.
+-- Separate from users.locked: that is the permanent, admin-cleared lock on a
+-- real account; this is a temporary hold that lifts by itself.
+CREATE TABLE IF NOT EXISTS login_throttle (
+  key VARCHAR(200) PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  window_started TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_until TIMESTAMPTZ
+);
+
 -- Password-recovery abuse throttle. The recovery endpoints (forgot-password,
 -- reset-password, request-password-reset) have no account to lock, so a source
 -- that hammers them with junk is throttled by IP: after `resetAbuseThreshold`
@@ -527,6 +603,11 @@ CREATE INDEX IF NOT EXISTS idx_disc_region ON discrepancies (region);
 -- backfill names the region every existing row already implicitly had.
 
 ALTER TABLE users            ADD COLUMN IF NOT EXISTS region VARCHAR(10) NOT NULL DEFAULT 'NRLDC';
+
+-- Set when someone other than the user chose the password (an admin creating,
+-- resetting or overriding it), or when it is still the shared default. The
+-- user can do nothing but choose their own until it is cleared.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE wbes_entities    ADD COLUMN IF NOT EXISTS region VARCHAR(10) NOT NULL DEFAULT 'NRLDC';
 ALTER TABLE system_logs      ADD COLUMN IF NOT EXISTS region VARCHAR(10);
 ALTER TABLE registration_requests ADD COLUMN IF NOT EXISTS region VARCHAR(10) NOT NULL DEFAULT 'NRLDC';
@@ -728,6 +809,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pwreset_pending_username
 CREATE INDEX IF NOT EXISTS idx_logs_created   ON system_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_revoked_expiry ON revoked_tokens (expires_at);
 CREATE INDEX IF NOT EXISTS idx_otp_expiry     ON login_otps (expires_at);
+CREATE INDEX IF NOT EXISTS idx_challenge_expiry ON auth_challenges (expires_at);
+CREATE INDEX IF NOT EXISTS idx_ratelimit_reset  ON rate_limit_hits (reset_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_user    ON sessions (LOWER(username)) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry  ON sessions (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pwhistory_user   ON password_history (LOWER(username), created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_captcha_expiry   ON captchas (expires_at);
 CREATE INDEX IF NOT EXISTS idx_device_user   ON trusted_devices (LOWER(username));
 CREATE INDEX IF NOT EXISTS idx_device_expiry ON trusted_devices (expires_at);
 
