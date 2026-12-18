@@ -348,15 +348,26 @@ Test a restore before you need one.
 
 ## Known advisories
 
-`npm audit` in `server/` reports **5 moderate advisories**, all one chain:
-`exceljs@4.4.0` → `uuid@8.3.2` (GHSA-w5hq-g745-h8pq, a missing buffer-bounds
-check in uuid `v3`/`v5`/`v6` **when a `buf` argument is passed**).
+`npm audit` reports **0 vulnerabilities** in both `server/` and the frontend
+(checked 18 Dec 2026). Run it again before every release: new advisories land
+against unchanged code.
 
-**Assessment — not reachable, left as-is.** exceljs calls only `uuid.v4()` (no
-buffer), so the vulnerable code path is never entered by the portal. Every
-available "fix" is worse than the advisory: `npm audit fix` is a no-op (exceljs
-pins uuid `^8`); `npm audit fix --force` downgrades exceljs to 3.4.0, a breaking
-change to the WBES bulk-upload and template code; an `overrides` bump to uuid
-`^11` is a three-major, ESM-only jump that risks breaking exceljs's `require`.
-Revisit when exceljs ships a release on a patched uuid. The frontend audit is
-clean (0 vulnerabilities).
+`exceljs@4.4.0` (last released Dec 2024) pins old versions of several
+dependencies, so `server/package.json` carries `overrides` that lift them to
+patched releases:
+
+| Override | Advisory | Notes |
+|---|---|---|
+| `uuid` → `^11.1.1` | GHSA-w5hq-g745-h8pq | exceljs calls only `uuid.v4()` |
+| `readdir-glob` → `minimatch ^11.0.10` | minimatch ReDoS | via exceljs → archiver@5 |
+| `exceljs` → `unzipper ^0.12.5` | GHSA-2756-j7rr-9464 (Zip Slip, high) | also drops `fstream`/`rimraf@2` |
+| `exceljs` → `glob ^14.0.9` | GHSA-c6wh-w8c3-cv3g (moderate) | `archiver-utils` calls only `glob.sync` |
+
+None of these were reachable from the portal: it uses the in-memory
+`Workbook` (`xlsx.writeBuffer`, `xlsx.write`, `xlsx.readFile`), which zips with
+JSZip. `unzipper` and `archiver` are loaded only by exceljs's streaming
+`WorkbookReader`/`WorkbookWriter`. Both of those were still tested with the
+overrides in place, as well as the `Workbook` round trip. **Do not run
+`npm audit fix --force`.** It "fixes" these by downgrading exceljs to 1.x, a
+breaking change to the WBES bulk upload and the export templates. Drop the
+overrides when exceljs ships a release on patched dependencies.
