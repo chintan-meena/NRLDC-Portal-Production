@@ -13,6 +13,7 @@ import { GRID_REGIONS, GNA_TYPES, isTradeCapableCategory, consentBadge } from '.
 import AcronymPicker from './AcronymPicker';
 import PasswordInput from './PasswordInput';
 import RemarkThread from './RemarkThread';
+import ConfirmDialog from './ConfirmDialog';
 import { useFeedback } from '../hooks/useFeedback';
 import { useModalDismiss } from '../hooks/useModalDismiss';
 import { originalFilename, isNetScheduleSummary } from '../utils/filenames';
@@ -22,6 +23,9 @@ import { parseTimeBlocks } from '../utils/timeBlocks';
 import { formatDateDMY, formatDateDMYHM, getStatusPriority, statusClass, todayISO, daysAgoISO, nowDatetimeLocal } from '../utils/format';
 import { AlertCircle, Plus, ClipboardList, Settings, CheckCircle2, XCircle, FileText, Upload, Calendar, RefreshCw, Download, User, Mail, Phone, Lock, Zap, Database, Search, AlertTriangle, Clock
 } from 'lucide-react';
+
+// The real-time e-mails are filed as PDFs; any PDF counts as "attached".
+const isPdfFile = (file) => /\.pdf$/i.test(file.name);
 
 export default function UserDashboard({ currentUser, onUserUpdate, activeTab, setActiveTab }) {
   // QCA coordination applies to Renewable Energy plants only. ISGS and States
@@ -105,6 +109,9 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
   // The outcome of a filing submit, shown as a modal dialog rather than an
   // inline banner: null | { ok: true, message } | { ok: false, error }.
   const [fileResult, setFileResult] = useState(null);
+  // Open while asking "no e-mail PDF attached — file anyway?" on submit.
+  const [confirmNoPdf, setConfirmNoPdf] = useState(false);
+  const hasPdfAttached = selectedFiles.some(isPdfFile);
 
   // Dismiss the outcome dialog on Escape, matching the app's other dialogs.
   useEffect(() => {
@@ -351,8 +358,10 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
   // Escape closes the detail dialog, and the list behind it stops scrolling.
   useModalDismiss(!!selectedRequest, () => setSelectedRequest(null));
 
-  const handleFormSubmit = async (e) => {
-    e.preventDefault();
+  // skipPdfCheck: the user has seen the "no e-mail PDF" warning and chosen to
+  // file anyway (the confirm dialog calls back in with it set).
+  const handleFormSubmit = async (e, skipPdfCheck = false) => {
+    e?.preventDefault();
     setFormError('');
     setFileResult(null);
 
@@ -404,6 +413,14 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
       && !reRaiseReqNo;
     if (netFileRequired && !selectedFiles.some(f => isNetScheduleSummary(f.name))) {
       setFormError('Attach the Net Schedule Report Summary (.xlsx) downloaded from WBES — its name starts with “NetSchdReportSummary@”. You may attach other supporting files alongside it.');
+      return;
+    }
+
+    // The e-mails exchanged with the RLDC during real-time operation are what
+    // the RLDC checks a discrepancy against, and they are the attachment most
+    // often forgotten. A warning, not a rule: the user may still file without.
+    if (!skipPdfCheck && !selectedFiles.some(isPdfFile)) {
+      setConfirmNoPdf(true);
       return;
     }
 
@@ -1378,6 +1395,16 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
               <label>{netFileRequiredNow
                 ? 'Upload Supporting Documents (Net Schedule Summary from WBES required)'
                 : 'Upload Supporting Documents'}</label>
+              {!hasPdfAttached && (
+                <div style={{ marginBottom: '10px' }}>
+                  <Banner type="warn">
+                    <strong>Attach the e-mails as PDF.</strong> Include every e-mail exchanged with the
+                    RLDC about this discrepancy during real-time operation (revision requests, replies,
+                    intimations). The RLDC checks your request against them. To save one from
+                    Outlook: open it, then File → Print → <em>Microsoft Print to PDF</em>.
+                  </Banner>
+                </div>
+              )}
               <div className="file-upload-zone" onClick={() => document.getElementById('file-picker').click()}>
                 <Upload size={32} style={{ color: 'var(--text-secondary)', marginBottom: '8px' }} />
                 <p style={{ fontSize: '0.9rem', fontWeight: '500' }}>Click to select files</p>
@@ -2071,6 +2098,25 @@ export default function UserDashboard({ currentUser, onUserUpdate, activeTab, se
           </div>
         </div>
       )}
+
+      {/* No PDF among the attachments: most often the real-time e-mails were
+          forgotten. Ask before filing; going back keeps the form as it is. */}
+      <ConfirmDialog
+        open={confirmNoPdf}
+        tone="warn"
+        title="No e-mail PDF attached"
+        message={reRaiseReqNo
+          ? 'This re-raise has no PDF attached. If the e-mails exchanged with the RLDC during real-time operation are not already on the earlier filing, attach them as PDF so the RLDC can verify your request.'
+          : 'You have not attached any PDF. Attach the e-mails exchanged with the RLDC about this discrepancy during real-time operation, saved as PDF, so the RLDC can verify your request.'}
+        details={[['Attached now', selectedFiles.length
+          ? selectedFiles.map(f => f.name).join(', ')
+          : 'Nothing']]}
+        focusCancel
+        cancelLabel="Go back and attach"
+        confirmLabel="Submit without e-mails"
+        onCancel={() => setConfirmNoPdf(false)}
+        onConfirm={() => { setConfirmNoPdf(false); handleFormSubmit(null, true); }}
+      />
 
       {/* Filing outcome — success offers home vs. file another; failure shows the reason. */}
       {fileResult && (

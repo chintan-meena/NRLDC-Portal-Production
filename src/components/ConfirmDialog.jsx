@@ -29,8 +29,10 @@ export default function ConfirmDialog({
   onConfirm,
   onCancel,
   passwordFor = null,
+  focusCancel = false,      // start on Cancel, so Enter takes the safe way out
 }) {
   const confirmRef = useRef(null);
+  const cancelRef = useRef(null);
   const passwordRef = useRef('');
   const [passwordError, setPasswordError] = useState('');
 
@@ -55,13 +57,14 @@ export default function ConfirmDialog({
   useEffect(() => {
     if (!open) return undefined;
     if (passwordFor) document.getElementById('confirm-dialog-password')?.focus();
+    else if (focusCancel) cancelRef.current?.focus();
     else confirmRef.current?.focus();
     const onKey = (e) => {
       if (e.key === 'Escape' && !busy) onCancel?.();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, busy, onCancel, passwordFor]);
+  }, [open, busy, onCancel, passwordFor, focusCancel]);
 
   if (!open) return null;
 
@@ -117,7 +120,7 @@ export default function ConfirmDialog({
         )}
 
         <div className="modal-actions">
-          <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>
+          <button ref={cancelRef} type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
           <button
