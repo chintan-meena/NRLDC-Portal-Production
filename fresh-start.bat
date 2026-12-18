@@ -7,7 +7,8 @@ echo.
 echo   This WIPES the entire database and creates ONE account:
 echo.
 echo       Username : admin@nldc
-echo       Password : Password@123   (change it after signing in)
+echo       Password : a one-off password, printed once at the end.
+echo                  You choose your own at the first sign-in.
 echo.
 echo   All existing users, plants and discrepancies will be LOST.
 echo   The five RLDC regions are recreated empty, ready for the
