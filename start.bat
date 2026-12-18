@@ -16,6 +16,7 @@ rem    - reinstalls packages (npm ci) when a package-lock.json has changed
 rem    - migrates the database when the schema is out of date (keeps data)
 rem
 rem  It never wipes the database. fresh-start.bat does that.
+rem  stop.bat stops the portal and PostgreSQL again.
 rem ==========================================================================
 setlocal EnableExtensions
 title NRLDC Portal (local)
@@ -148,7 +149,8 @@ echo   Sign in with your local account. The old shared Password@123 is refused;
 echo   to give an account a one-off password:
 echo       node server\scripts\set-password.js ^<username^>
 echo.
-echo   Ctrl+C stops the portal. PostgreSQL keeps running in its own window.
+echo   Ctrl+C stops the portal. PostgreSQL keeps running in its own window;
+echo   stop.bat stops both.
 echo.
 exit /b 0
 
@@ -157,10 +159,10 @@ node -e "require('net').connect(%PGPORT%,'%PGHOST%').on('connect',function(){pro
 exit /b %errorlevel%
 
 :port_free
-netstat -ano -p tcp | findstr /c:":%~1 " | findstr LISTENING >nul
+netstat -ano | findstr /c:":%~1 " | findstr LISTENING >nul
 if errorlevel 1 exit /b 0
 echo   X Port %~1 is already in use - is the portal already running?
-for /f "tokens=5" %%p in ('netstat -ano -p tcp ^| findstr /c:":%~1 " ^| findstr LISTENING') do (echo     held by PID %%p - stop it with:  taskkill /PID %%p /F & goto :port_busy)
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr /c:":%~1 " ^| findstr LISTENING') do (echo     held by PID %%p - stop it with:  taskkill /PID %%p /F & goto :port_busy)
 :port_busy
 exit /b 1
 
